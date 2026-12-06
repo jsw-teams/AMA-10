@@ -1,0 +1,154 @@
+# AMA-10 Production Agent Target Configuration (3.5B-4B Golden 6GB Redline / 128K Context)
+# Calibrated strictly to Windows 11 6GB Laptop physical boundaries (PDF Section 2 & 4):
+# - Physical VRAM: 6.0 GB (6,144 MiB) -> subtract ~1.2 GB Windows 11 WDDM + CUDA + workspace
+#   -> HARD SAFE MODEL+KV REDLINE <= 4.8 GB (prevents Windows shared-RAM fallback / OOM)
+# - ~3.51B GPU-resident QAT INT4 backbone (~1.75 GB) + ~2.0B host-RAM PLE (~2.0 GB RAM)
+# - FP16 high-precision vision & speech perception (~0.50 GB)
+# - MLA + Q8 KV Cache + Mid-to-Top KV Sharing keeps 32K KV ~0.22 GB and 128K KV ~0.88 GB
+# - Total VRAM including 1.2 GB Windows 11 system/CUDA overhead: ~4.3 GB @ 128K (SAFE <= 4.8 GB!)
+
+model_name: "ama10-prod-agent-4b-128k-win6gb"
+seed: 42
+from_scratch: true
+
+tokenizer:
+  vocab_size: 131072          # Production multilingual + code + agent control vocab
+  byte_fallback: true
+  languages: ["en", "zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt", "vi"]
+  audio_vocab_size: 2048
+  reserve_special_tokens: 512 # Includes agent_md, tool_call/result, gui_obs/action, verify
+
+backbone:
+  arch_type: "dense"          # Switch to "bitnet" for 1.58-bit ternary (~0.93 GB weights!)
+  hidden_size: 3072           # Golden 32L / 3072 / 8192 ratio (Llama4-Edge-4B / Phi-4-Mini)
+  intermediate_size: 8192
+  num_hidden_layers: 32
+  num_attention_heads: 24
+  num_key_value_heads: 4
+  head_dim: 128
+  max_position_embeddings: 131072  # 128K production agent context
+  norm_type: "pre_rmsnorm"
+  use_qk_norm: true
+  use_bias: false
+  rms_norm_eps: 1.0e-5
+  rope_theta: 5000000.0
+  attention_mode: "mla"            # Switchable: mla | irope (3:1 4K local / NoPE global)
+  irope_local_window: 4096
+  irope_global_every: 4
+  nope_temp_scaling: true
+  nope_temp_beta: 0.12
+  nope_temp_floor_scale: 512.0
+  v2pe_enabled: true
+  v2pe_delta: 0.25
+  mla_kv_lora_rank: 256
+  mla_q_lora_rank: 512
+  mla_qk_rope_head_dim: 64
+  mla_qk_nope_head_dim: 64
+  mla_v_head_dim: 128
+  mla_use_calibrated_knorm: true
+  use_ple: true
+  ple_dim: 256
+  ple_offload_to_cpu: true
+  kv_share_start_layer: 22
+  moe_num_experts: 8
+  moe_top_k: 2
+  moe_aux_loss_coef: 0.01
+
+vision:
+  enabled: true
+  image_size: 448                  # High-res GUI / OCR / document / screenshot track
+  patch_size: 14
+  vision_hidden_size: 768
+  vision_num_layers: 12
+  vision_num_heads: 12
+  max_tiles: 8                     # Supports ultra-wide desktop screenshots & dense docs
+  include_thumbnail: true
+  pixel_shuffle_factor: 2
+  deepstack_enabled: true
+  deepstack_encoder_layers: [3, 7, 11]
+  deepstack_decoder_layers: [0, 1, 2]
+  video_enabled: true
+  video_pyramid_channels: [128, 256, 512]
+  video_resampler_num_queries: 64  # Dense spatio-temporal queries for video/embodied streams
+  video_temporal_stride: 2
+
+speech:
+  enabled: true
+  sample_rate: 16000
+  n_mels: 80
+  frame_rate_hz: 50.0
+  encoder_dim: 512
+  encoder_layers: 8
+  encoder_heads: 8
+  conformer_conv_kernel: 15
+  streaming_chunk_frames: 20
+  num_languages: 12
+  prosody_dim: 64
+  audio_vocab_size: 2048
+  audio_codebooks: 4
+  dual_track_decoding: true
+  follow_input_language: true
+  vocoder_hop_length: 320
+  vocoder_hidden_dim: 256
+
+modality_lora:
+  enabled: true
+  rank: 32
+  alpha: 64.0
+  dropout: 0.05
+  modalities: ["text", "vision", "speech"]
+  target_modules: ["q_proj", "v_proj", "o_proj"]
+
+metap:
+  is_proxy: false
+  base_hidden_size: 256
+  base_lr: 3.0e-3
+  init_std: 0.02
+  residual_scale_by_depth: true
+  embedding_lr_mult: 1.0
+  hidden_lr_mult: 1.0
+  output_lr_mult: 0.5
+  vision_lr_mult: 0.5
+  speech_lr_mult: 0.5
+
+training:
+  seq_len: 32768                   # Progressive long-context extension up to 131,072
+  micro_batch_size: 1
+  grad_accum_steps: 32
+  max_steps: 250000
+  warmup_steps: 4000
+  decay_steps: 40000
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+  dtype: "bfloat16"
+  user_prompt_masking: true
+  mpo_beta: 0.1
+  distill_alpha: 0.5
+  distill_temperature: 2.0
+  stages:
+    - name: "connector_warmup"
+      steps: 15000
+      freeze_backbone: true
+      active_modalities: ["vision", "speech"]
+    - name: "perception_strengthen"
+      steps: 45000
+      freeze_backbone: false
+      active_modalities: ["text", "vision", "speech"]
+    - name: "multilingual_native_joint"
+      steps: 150000
+      freeze_backbone: false
+      active_modalities: ["text", "vision", "speech"]
+    - name: "concept_balanced_sft_rl"
+      steps: 40000
+      freeze_backbone: false
+      active_modalities: ["text", "vision", "speech"]
+
+edge_target:
+  device_name: "RTX 4050 Laptop GPU"
+  vram_budget_gb: 6.0
+  kv_cache_dtype: "int8"
+  weight_bits: 4
+  target_ttft_ms: 450.0
+  target_decode_tps: 25.0
+  target_speech_e2e_ms: 500.0

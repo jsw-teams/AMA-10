@@ -1,0 +1,14 @@
+# Production training acceptance gate
+
+The intended acceptance level remains **production training on suitable real data**, not the smoke examples. The gate below is not met by passing unit tests or by reporting lower next-token loss alone. The current repository is not production-accepted.
+
+| Gate | Required evidence | Current state |
+| --- | --- | --- |
+| Real data and provenance | User-approved, version-pinned source files; stable record IDs; per-source/per-language counts; documented preparation and filtering; duplicate and contamination analysis across train/validation/test | Candidate sources are listed in `training_data_sources.md`. No data was downloaded or supplied. The text runner records the corpus hash and rejects exact normalized text/SFT prompt overlap; it also rejects exact `agent.md` matches. It does not detect partial or semantic leakage. |
+| Training reliability | Full intended training objective; resumable optimizer/model/tokenizer state; run configuration and RNG/data position; periodic checkpoints; no silent truncation or fallback to fixtures | The local text runner handles raw text pretraining or SFT and writes a checkpoint at the end. It does not yet provide production interruption/resume and does not ingest media. |
+| Independent quality evaluation | Locked test set and task metrics by language/task, baselines, confidence intervals or repeated-run variation, and a written error analysis | Current external runner reports validation target-token NLL. Built-in synthetic audit probes are diagnostic proxies and are not promotion-eligible. |
+| Multimodal quality | Actual paired images/audio/video, correct targets and loss paths, held-out real-media evaluation, and modality-specific metrics | Not implemented in the external training runner. Random tensors, text markers, and synthetic templates do not count. |
+| Target hardware | Run the candidate checkpoint on the intended GPU/runtime; record peak memory, throughput, latency, failures, and exact software/device versions | Edge profiler estimates are not target measurements. Speech end-to-end latency is not measured. Export adapters do not currently build named deployment engines. |
+| Anti-cheat / integrity | Verifier targets come from a separate trusted task source; test splits cannot be changed by candidates; score computation is reproducible; failed or missing evidence blocks promotion | Candidate-provided expected values and target boxes are ignored by `verify_candidate`; task references are passed separately. RSI samples remain deterministic smoke fixtures, not model-generated evidence. |
+
+Passing the current smoke suite only checks code paths. It cannot satisfy these gates. Do not describe the model as production-trained, production-ready, multimodally capable, or deployed until the corresponding evidence exists.

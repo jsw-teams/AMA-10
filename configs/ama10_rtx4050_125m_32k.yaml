@@ -1,0 +1,175 @@
+# AMA-10 125M / 32K-Context Hardware-Maxed Native Multimodal Config (RTX 4050 Laptop 6GB VRAM)
+# Maximizes real from-scratch capacity & production context length within the 4.8 GB Win11 redline:
+# - ~125M native multimodal params (768d, 12L, 2048 SwiGLU, 12Q/4KV GQA, 16384 single-digit BPE)
+# - Native 32,768-token iRoPE 3:1 + NoPE Temperature Scaling + V2PE + KV sharing context window
+# - Training seq_len=512 (fits full external agent.md + real GSM8K + real MBPP without truncation)
+# - Hybrid Conv-Stem ViT (64 crisp spatial tokens) + DeepStack + Streaming Conformer + Mixture-of-LoRAs
+# - bfloat16 + gradient_checkpointing keeps peak training VRAM ~3.2-3.9 GB (strictly <= 4.8 GB redline)
+
+model_name: "ama10-rtx4050-125m-32k-generalist"
+seed: 42
+from_scratch: true
+
+tokenizer:
+  vocab_size: 16384
+  byte_fallback: true
+  languages: ["en", "zh", "ja", "es", "fr", "ar", "hi", "de"]
+  audio_vocab_size: 256
+  reserve_special_tokens: 128
+
+backbone:
+  arch_type: "dense"
+  hidden_size: 768
+  intermediate_size: 2048
+  num_hidden_layers: 12
+  num_attention_heads: 12
+  num_key_value_heads: 4
+  head_dim: 64
+  max_position_embeddings: 32768
+  norm_type: "pre_rmsnorm"
+  use_qk_norm: true
+  use_bias: false
+  rms_norm_eps: 1.0e-5
+  rope_theta: 1000000.0
+  attention_mode: "irope"
+  irope_local_window: 1024
+  irope_global_every: 4
+  nope_temp_scaling: true
+  nope_temp_beta: 0.1
+  nope_temp_floor_scale: 256.0
+  v2pe_enabled: true
+  v2pe_delta: 0.25
+  mla_kv_lora_rank: 192
+  mla_q_lora_rank: 256
+  mla_qk_rope_head_dim: 32
+  mla_qk_nope_head_dim: 32
+  mla_v_head_dim: 64
+  mla_use_calibrated_knorm: true
+  use_ple: false
+  ple_dim: 64
+  ple_offload_to_cpu: true
+  kv_share_start_layer: 10
+  moe_num_experts: 4
+  moe_top_k: 2
+  moe_aux_loss_coef: 0.01
+
+vision:
+  enabled: true
+  image_size: 56
+  patch_size: 7
+  vision_hidden_size: 256
+  vision_num_layers: 4
+  vision_num_heads: 4
+  max_tiles: 1
+  include_thumbnail: false
+  pixel_shuffle_factor: 1        # 8x8 = 64 crisp spatial visual tokens
+  deepstack_enabled: true
+  deepstack_encoder_layers: [1, 3]
+  deepstack_decoder_layers: [0, 1]
+  video_enabled: true
+  video_pyramid_channels: [32, 64, 128]
+  video_resampler_num_queries: 8
+  video_temporal_stride: 2
+
+speech:
+  enabled: true
+  sample_rate: 16000
+  n_mels: 64
+  frame_rate_hz: 50.0
+  encoder_dim: 256
+  encoder_layers: 3
+  encoder_heads: 4
+  conformer_conv_kernel: 9
+  streaming_chunk_frames: 16
+  num_languages: 8
+  prosody_dim: 32
+  audio_vocab_size: 256
+  audio_codebooks: 2
+  dual_track_decoding: true
+  follow_input_language: true
+  vocoder_hop_length: 320
+  vocoder_hidden_dim: 96
+
+modality_lora:
+  enabled: true
+  rank: 16
+  alpha: 32.0
+  dropout: 0.05
+  modalities: ["text", "vision", "speech"]
+  target_modules: ["q_proj", "v_proj", "o_proj"]
+
+metap:
+  is_proxy: false
+  base_hidden_size: 256
+  base_lr: 1.2e-3
+  init_std: 0.02
+  residual_scale_by_depth: true
+  embedding_lr_mult: 1.0
+  hidden_lr_mult: 1.0
+  output_lr_mult: 0.5
+  vision_lr_mult: 1.0
+  speech_lr_mult: 1.0
+
+training:
+  seq_len: 512
+  micro_batch_size: 4
+  grad_accum_steps: 3
+  max_steps: 2600
+  warmup_steps: 120
+  decay_steps: 780
+  min_lr_ratio: 0.05
+  weight_decay: 0.05
+  grad_clip: 1.0
+  dtype: "bfloat16"
+  user_prompt_masking: true
+  mpo_beta: 0.1
+  mpo_sft_weight: 0.2
+  distill_temperature: 2.0
+  distill_alpha: 0.5
+  stages:
+    - name: "connector_warmup"
+      steps: 120
+      freeze_backbone: true
+      active_modalities: ["vision", "speech"]
+      domain_weights:
+        interdisciplinary_vision: 0.50
+        multilingual_ocr_chart: 0.25
+        multilingual_speech: 0.25
+    - name: "perception_strengthen"
+      steps: 440
+      freeze_backbone: false
+      active_modalities: ["vision", "speech"]
+      domain_weights:
+        interdisciplinary_vision: 0.40
+        multilingual_ocr_chart: 0.35
+        multilingual_speech: 0.25
+    - name: "multilingual_native_joint"
+      steps: 1240
+      freeze_backbone: false
+      active_modalities: ["text", "vision", "speech"]
+      domain_weights:
+        multilingual_nlu: 0.30
+        code_math: 0.30
+        interdisciplinary_vision: 0.15
+        multilingual_ocr_chart: 0.15
+        multilingual_speech: 0.10
+    - name: "concept_balanced_sft_rl"
+      steps: 800
+      freeze_backbone: false
+      active_modalities: ["text", "vision", "speech"]
+      domain_weights:
+        multilingual_nlu: 0.22
+        code_math: 0.34
+        interdisciplinary_vision: 0.16
+        multilingual_ocr_chart: 0.16
+        multilingual_speech: 0.12
+
+edge:
+  vram_budget_gb: 4.8
+  kv_quant_bits: 8
+  weight_quant_bits: 4
+  target_decode_tps: 20.0
+  target_speech_e2e_ms: 500.0
+  vprune_keep_ratio: 0.5
+  enable_entropy_ptq: true
+  enable_qat: true

@@ -1,0 +1,56 @@
+# AMA-10 Recursive Self-Improvement (RSI) Loop Configuration
+# Controls dynamic checkpoint auditing, weakness-targeted synthesis,
+# deterministic verification, dynamic curriculum mixing, self-distillation,
+# and no-regression promotion gating within the 6GB edge hardware envelope.
+
+rsi:
+  max_rounds: 5
+  samples_per_weak_domain: 12
+  rejection_sampling_k: 4
+  deep_think_ratio: 0.6
+  enable_self_distillation: true
+  self_distill_steps: 6
+  micro_sft_steps: 8
+  learning_rate: 5.0e-4
+  min_verified_pass_rate: 0.25
+  max_synthetic_mix_ratio: 0.35   # Cap synthetic ratio to prevent Model Collapse
+  exploration_temp_init: 0.7
+  exploration_temp_step: 0.15
+  exploration_temp_max: 1.2
+
+auditor:
+  weakness_threshold: 0.72
+  domains:
+    multilingual_nlu: 0.18
+    world_knowledge: 0.14
+    code_math: 0.20
+    multilingual_ocr_chart: 0.16
+    interdisciplinary_vision: 0.14
+    speech_asr_lang_follow: 0.18
+  saturation:
+    image_max_effective_epochs: 3.5
+    video_max_effective_epochs: 2.5
+    speech_max_effective_epochs: 4.0
+    min_gain_per_epoch: 0.015
+  interference:
+    max_vision_drop_from_text: 0.03
+    max_speech_drop_from_vision: 0.03
+    target_cot_ratio_min: 0.20
+    target_cot_ratio_max: 0.55
+    nope_entropy_dilution_threshold: 0.92   # Normalized attention entropy upper warning
+
+verifier:
+  code_timeout_seconds: 3.0
+  math_rel_tol: 1.0e-6
+  min_lang_consistency: 0.75
+  min_visual_iou: 0.5
+  strict_dedup: true
+
+promotion_gate:
+  min_composite_gain: 0.002       # Candidate must achieve net composite gain
+  max_domain_regression: 0.03     # No individual core domain may regress more than 3%
+  enforce_edge_vram_limit: true
+  max_vram_gb: 6.0
+  enforce_speech_latency_limit: true
+  max_speech_e2e_ms: 500.0
+  rollback_on_fail: true
