@@ -45,6 +45,8 @@ typedef struct {
     CUfunction gather_rows_f32;
     CUfunction scatter_add_f32;
     CUfunction moe_sparse_bwd_prep;
+    /* Incremental O(T) Single-Token KV-Cache GQA Decode Kernel (PART 10 Edge Speedup!) */
+    CUfunction attn_decode_step;
 } ama10_gpu_kernels_t;
 
 int ama10_gpu_kernels_init(ama10_cuda_ctx_t *ctx, ama10_gpu_kernels_t *k);

@@ -761,6 +761,35 @@ static const char *AMA10_CUDA_KERNELS_SRC =
 "    if (tid == 0) d_gates_e[t] = s_dot[0];\n"
 "}\n"
 "\n"
+"/* Incremental O(T) Single-Token KV-Cache GQA Decode Kernel (1 warp per head, 0 extra VRAM!) */\n"
+"__global__ void k_attn_decode_step(const float *q, const float *k_cache, const float *v_cache, float *out, int kv_len, int Hq, int Hk, int Dh, int window) {\n"
+"    int h = blockIdx.x;\n"
+"    int lane = threadIdx.x;\n"
+"    if (h >= Hq || lane >= 32) return;\n"
+"    int kv_h = h / (Hq / Hk);\n"
+"    float inv_sqrt_d = rsqrtf((float)Dh);\n"
+"    const float *qh = q + (size_t)h * Dh;\n"
+"    float q0 = qh[lane] * inv_sqrt_d;\n"
+"    float q1 = qh[lane + 32] * inv_sqrt_d;\n"
+"    int start_j = (window > 0 && (kv_len - window) > 0) ? (kv_len - window) : 0;\n"
+"    float m_max = -1e30f, l_sum = 0.0f, acc0 = 0.0f, acc1 = 0.0f;\n"
+"    for (int j = start_j; j < kv_len; ++j) {\n"
+"        size_t kv_off = ((size_t)j * Hk + kv_h) * Dh;\n"
+"        float score = warp32_sum(q0 * k_cache[kv_off + lane] + q1 * k_cache[kv_off + lane + 32]);\n"
+"        float new_max = fmaxf(m_max, score);\n"
+"        float exp_old = __expf(m_max - new_max);\n"
+"        float exp_cur = __expf(score - new_max);\n"
+"        acc0 = acc0 * exp_old + exp_cur * v_cache[kv_off + lane];\n"
+"        acc1 = acc1 * exp_old + exp_cur * v_cache[kv_off + lane + 32];\n"
+"        l_sum = l_sum * exp_old + exp_cur;\n"
+"        m_max = new_max;\n"
+"    }\n"
+"    float inv_l = 1.0f / fmaxf(l_sum, 1e-12f);\n"
+"    float *oh = out + (size_t)h * Dh;\n"
+"    oh[lane] = acc0 * inv_l;\n"
+"    oh[lane + 32] = acc1 * inv_l;\n"
+"}\n"
+"\n"
 "} /* extern C */\n";
 
 int ama10_gpu_kernels_init(ama10_cuda_ctx_t *ctx, ama10_gpu_kernels_t *k) {
@@ -798,6 +827,7 @@ int ama10_gpu_kernels_init(ama10_cuda_ctx_t *ctx, ama10_gpu_kernels_t *k) {
     rc |= ama10_cuda_get_func(k->mod, "k_gather_rows_f32", &k->gather_rows_f32);
     rc |= ama10_cuda_get_func(k->mod, "k_scatter_add_f32", &k->scatter_add_f32);
     rc |= ama10_cuda_get_func(k->mod, "k_moe_sparse_bwd_prep", &k->moe_sparse_bwd_prep);
+    rc |= ama10_cuda_get_func(k->mod, "k_attn_decode_step", &k->attn_decode_step);
     if (rc != 0) {
         fprintf(stderr, "[AMA10-GPU] Failed to bind one or more NVRTC kernel functions!\n");
         return -2;

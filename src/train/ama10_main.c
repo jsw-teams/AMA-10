@@ -222,11 +222,13 @@ static void run_spot_checks(ama10_model_t *m, const ama10_vocab_t *v) {
 
 int main(int argc, char **argv) {
     int run_tests = 0, resume = 0, spot_only = 0, run_mm = 0;
-    int pretrain_steps = 0, sft_steps = 0, rsi_rounds = 0, grad_accum = 8, think_loops = 1;
+    int pretrain_steps = 0, sft_steps = 0, rsi_rounds = 0, grad_accum = 8, think_loops = 1, sft_mix_pct = 70;
     uint64_t cursor_offset = 0;
     float pt_lr = 6.0e-4f, sft_lr = 1.5e-4f;
     const char *data_dir = "runs/ama10_data";
     const char *ckpt_path = "runs/ama10_data/ama10_best.bin";
+    const char *pt_data_override = NULL;
+    const char *sft_data_override = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--test") == 0) run_tests = 1;
@@ -243,9 +245,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--sft-lr") == 0 && i + 1 < argc) sft_lr = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir = argv[++i];
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
+        else if (strcmp(argv[i], "--pretrain-data") == 0 && i + 1 < argc) pt_data_override = argv[++i];
+        else if (strcmp(argv[i], "--sft-data") == 0 && i + 1 < argc) sft_data_override = argv[++i];
+        else if (strcmp(argv[i], "--sft-mix") == 0 && i + 1 < argc) sft_mix_pct = atoi(argv[++i]);
     }
     if (grad_accum < 1) grad_accum = 1;
     if (think_loops < 1) think_loops = 1;
+    if (sft_mix_pct < 10) sft_mix_pct = 10;
+    if (sft_mix_pct > 100) sft_mix_pct = 100;
 
     double t_start = ama10_time_ms();
     ama10_config_t cfg;
@@ -258,14 +265,24 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("=== AMA-10 100%% PURE C11 ENGINE (Top-%d/%d MoE + Loop=%d + Unlikelihood + 32k BPE / 1024 ctx) | GPU: %s (sm_%d%d) ===\n",
-           cfg.top_k_experts, cfg.num_experts, cfg.think_loops,
+    ama10_param_stats_t pstats;
+    uint64_t opt_vis_params = 1682314ULL; /* Vision bridge (1,655,808 GPU) + MNIST MLP (26,506 CPU), on-demand */
+    uint64_t bdh_mem_params = 131072ULL;  /* BDH 1024x64 synapse + encoder, on-demand */
+    ama10_model_compute_param_stats(&model, opt_vis_params, bdh_mem_params, run_mm, 0, &pstats);
+    printf("=== AMA-10 100%% PURE C11 ENGINE (Top-%d/%d MoE + Loop=%d [%dL, %.2fx] + 32k BPE / 1024 ctx) | GPU: %s (sm_%d%d) ===\n",
+           pstats.active_experts, pstats.total_experts, cfg.think_loops, pstats.effective_layers, pstats.loop_compute_mult,
            model.cu.device_name, model.cu.compute_major, model.cu.compute_minor);
     printf("Creators: developer toewpq & collaborator Antigravity\n");
-    printf("Params: total=%llu (%.2fB) | trainable=%zu (%.1fM, E=%dx%d MoE, tied=%d, Mixtral/GGUF-exact=1) | vocab=%d | seq_len=%d | context=%d (1M)\n",
-           (unsigned long long)model.total_logical_params, model.total_logical_params / 1e9,
-           model.total_trainable_elems, model.total_trainable_elems / 1e6,
-           cfg.num_experts, cfg.ffn_dim, cfg.tie_word_embeddings,
+    printf("Params [PART 1.3 EXACT]: P_core=%llu (%.2fM) | P_core_active=%llu (%.2fM, %.1f%%) | P_optional=%llu (%.2fM, active=%d) | P_adapter=%llu (%.2fM)\n",
+           (unsigned long long)pstats.p_core, pstats.p_core / 1e6,
+           (unsigned long long)pstats.p_core_active, pstats.p_core_active / 1e6,
+           100.0 * (double)pstats.p_core_active / (double)pstats.p_core,
+           (unsigned long long)pstats.p_optional, pstats.p_optional / 1e6, run_mm,
+           (unsigned long long)pstats.p_adapter, pstats.p_adapter / 1e6);
+    printf("  P_total=%llu (%.2fM) | P_active=%llu (%.2fM) | P_trainable=%llu | P_legacy_unused=%llu | vocab=%d | seq_len=%d | context=%d (1M)\n",
+           (unsigned long long)pstats.p_total, pstats.p_total / 1e6,
+           (unsigned long long)pstats.p_active, pstats.p_active / 1e6,
+           (unsigned long long)pstats.p_trainable, (unsigned long long)pstats.p_unused_legacy,
            cfg.vocab_size, cfg.max_seq_len, cfg.native_context_len);
     print_hw_vram("Init", &model);
 
@@ -287,8 +304,10 @@ int main(int argc, char **argv) {
         snprintf(p_wt, sizeof(p_wt), "%s/holdout_wikitext.bin", data_dir);
         snprintf(p_oa, sizeof(p_oa), "%s/holdout_oasst1.bin", data_dir);
         snprintf(p_ml, sizeof(p_ml), "%s/holdout_multilingual.bin", data_dir);
-        snprintf(p_pt, sizeof(p_pt), "%s/pretrain.bin", data_dir);
-        snprintf(p_sft, sizeof(p_sft), "%s/sft.bin", data_dir);
+        if (pt_data_override) snprintf(p_pt, sizeof(p_pt), "%s", pt_data_override);
+        else snprintf(p_pt, sizeof(p_pt), "%s/pretrain.bin", data_dir);
+        if (sft_data_override) snprintf(p_sft, sizeof(p_sft), "%s", sft_data_override);
+        else snprintf(p_sft, sizeof(p_sft), "%s/sft.bin", data_dir);
         snprintf(p_vis, sizeof(p_vis), "%s/train_vision.bin", data_dir);
         snprintf(p_pt_ckpt, sizeof(p_pt_ckpt), "%s/ama10_pretrain.bin", data_dir);
         snprintf(p_voice, sizeof(p_voice), "%s/voice_wavs", data_dir);
@@ -380,7 +399,7 @@ int main(int argc, char **argv) {
                     printf("  [Pretrain-Eval step %d] wt_ppl=%.2f | ml_5lang_ppl=%.2f | oasst_ppl=%.2f | next_cursor=%llu\n",
                            step, wt, ml, oa, (unsigned long long)cursor);
                     print_5lang_ppl(&model, &h_ml);
-                    ama10_model_save(&model, p_pt_ckpt);
+                    if (!pt_data_override) ama10_model_save(&model, p_pt_ckpt);
                     ama10_model_save(&model, ckpt_path);
                     ama10_model_enter_train_vmm(&model);
                     fflush(stdout);
@@ -410,8 +429,8 @@ int main(int argc, char **argv) {
                 for (int ga = 0; ga < grad_accum; ++ga) {
                     int is_sft_blk = 0;
                     for (int b = 0; b < B; ++b) {
-                        /* 70% clean multilingual/multimodal SFT, 30% pretrain knowledge anchor (prevents encyclopedic PPL drift!) */
-                        const ama10_token_dataset_t *src = ((next_u64() % 100) < 70) ? &ds_sft : &ds_pt;
+                        /* Configurable SFT/Pretrain replay ratio (--sft-mix, default 70% SFT / 30% pretrain) */
+                        const ama10_token_dataset_t *src = ((int)(next_u64() % 100) < sft_mix_pct) ? &ds_sft : &ds_pt;
                         if (src == &ds_sft) is_sft_blk = 1;
                         uint32_t idx = (src == &ds_sft)
                             ? (uint32_t)((sft_cur++) % src->n_samples)

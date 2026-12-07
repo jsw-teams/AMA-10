@@ -105,14 +105,43 @@ typedef struct {
     /* Shared MoE scratch & Loop latent buffer in vmm_acts (saves 384 MB per-layer FFN VRAM!) */
     CUdeviceptr moe_x, d_moe_x, moe_g, moe_u, moe_act, moe_out, d_moe_out;
     CUdeviceptr router_logits, d_router_logits, d_moe_gates, moe_load_f;
-    CUdeviceptr loop_buf;
+    CUdeviceptr loop_buf, loop_x4_save;
     CUdeviceptr fp16_a, fp16_b; /* Shared BF16 Tensor Core staging buffers in vmm_acts */
     CUdeviceptr d_loss_sum, d_valid_cnt, d_grad_sq;
 
     ama10_layer_t *layers;
     int training_buffers_active;
     float unlikelihood_alpha; /* Bigram Unlikelihood weight (Welleck et al., ICLR 2020); 0.0f during pretrain/eval */
+    float last_loop_delta_l2; /* Measured normalized rel_dH = ||h_new - h_prev||_2 / ||h_prev||_2 for Loop>1 */
+    float loop_stop_thresh;   /* Adaptive Stopping threshold on rel_dH (0.0f = disabled; e.g. 0.45f = Stop_k) */
+    int last_loop_steps;      /* Actual loop count executed on last forward pass (1..think_loops) */
+    int disable_kv_cache;     /* 0 = O(T) incremental KV-cache enabled (default); 1 = O(T^2) full-prefix reference */
 } ama10_model_t;
+
+typedef struct {
+    uint64_t p_core;             /* True core transformer weights (embed + norms + attn + router + experts) */
+    uint64_t p_core_active;      /* Active core weights per token forward at top_k/E (Loop=1) */
+    uint64_t p_optional;         /* Optional on-demand modality encoders (e.g., vision) */
+    uint64_t p_adapter;          /* Optional adapters / BDH synaptic state */
+    uint64_t p_total;            /* p_core + p_optional + p_adapter */
+    uint64_t p_active;           /* p_core_active + active optional + active adapter */
+    uint64_t p_trainable;        /* Trainable core parameters */
+    uint64_t p_unused_legacy;    /* Legacy 2-bit/PLE params (0 when disabled) */
+    int active_experts;          /* top_k_experts */
+    int total_experts;           /* num_experts */
+    int effective_layers;        /* num_layers + 8 * (think_loops - 1) */
+    int layer_evals_per_fwd;     /* num_layers + 12 * (think_loops - 1) */
+    float loop_compute_mult;     /* layer_evals_per_fwd / num_layers */
+} ama10_param_stats_t;
+
+void ama10_model_compute_param_stats(
+    const ama10_model_t *m,
+    uint64_t p_optional,
+    uint64_t p_adapter,
+    int optional_active,
+    int adapter_active,
+    ama10_param_stats_t *out
+);
 
 void ama10_config_default_1_3b(ama10_config_t *cfg);
 int ama10_model_init(ama10_model_t *m, const ama10_config_t *cfg, int device_id);
@@ -149,6 +178,9 @@ float ama10_model_train_step(
 
 /* Compute exact mean CE loss & perplexity on a token dataset (no_grad) */
 float ama10_model_eval_ppl(ama10_model_t *m, const ama10_token_dataset_t *ds, int max_samples);
+
+/* Extract L2-normalized mean-pooled final-layer contextual hidden state (h_final_norm[D]) for BDH semantic keys */
+int ama10_model_extract_hidden(ama10_model_t *m, const uint16_t *ids, int T, float *out_pooled_d);
 
 /* Autoregressive generation (greedy, temperature, or nucleus top-p; ZERO repetition_penalty) in pure C11 */
 int ama10_model_generate(

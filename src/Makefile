@@ -4,6 +4,7 @@ LDFLAGS = -lm
 
 CORE_SRCS = \
 	memory/ama10_cuda.c \
+	memory/ama10_opencl.c \
 	memory/ama10_vmm.c \
 	kernels/ama10_kernels.c \
 	kernels/ama10_gpu_kernels.c \
