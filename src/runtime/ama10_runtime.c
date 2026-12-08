@@ -363,3 +363,175 @@ int ama10_verify_math_answer(const char *generated, int expected_val) {
     }
     return last_found && (last_val == expected_val);
 }
+
+/* ============================================================================
+ * LA-AHE Lossless Byte-Level + Trusted Protocol Codec (Sections 3 & 4)
+ * ============================================================================ */
+size_t ama10_byte_encode_raw(const uint8_t *bytes, size_t n_bytes, uint16_t *out_ids, size_t max_ids) {
+    if (!bytes || !out_ids || n_bytes == 0 || max_ids == 0) return 0;
+    size_t n = (n_bytes < max_ids) ? n_bytes : max_ids;
+    for (size_t i = 0; i < n; ++i) {
+        out_ids[i] = (uint16_t)bytes[i]; /* Strictly 0..255: ZERO string-based tag elevation! */
+    }
+    return n;
+}
+
+size_t ama10_byte_encode_message(
+    uint16_t role_proto_id,
+    const uint8_t *content,
+    size_t content_len,
+    uint16_t *out_ids,
+    size_t max_ids
+) {
+    if (!out_ids || max_ids < 3) return 0;
+    if (role_proto_id < AMA10_PROTO_ROLE_SYSTEM || role_proto_id > AMA10_PROTO_MOD_VIDEO) {
+        role_proto_id = AMA10_PROTO_ROLE_USER;
+    }
+    size_t pos = 0;
+    out_ids[pos++] = AMA10_PROTO_MSG_START;
+    out_ids[pos++] = role_proto_id;
+    if (content && content_len > 0 && pos + 1 < max_ids) {
+        size_t avail = max_ids - pos - 1; /* reserve 1 slot for MSG_END */
+        pos += ama10_byte_encode_raw(content, content_len, out_ids + pos, avail);
+    }
+    out_ids[pos++] = AMA10_PROTO_MSG_END;
+    return pos;
+}
+
+size_t ama10_byte_decode_raw(
+    const uint16_t *ids,
+    size_t n_ids,
+    uint8_t *out_bytes,
+    size_t max_bytes,
+    int stop_on_msg_end
+) {
+    if (!ids || !out_bytes || n_ids == 0 || max_bytes == 0) return 0;
+    size_t pos = 0;
+    for (size_t i = 0; i < n_ids && pos < max_bytes; ++i) {
+        uint16_t id = ids[i];
+        if (stop_on_msg_end && (id == AMA10_PROTO_EOS || id == AMA10_PROTO_MSG_END)) break;
+        if (id < AMA10_PROTO_BASE) {
+            out_bytes[pos++] = (uint8_t)id;
+        }
+    }
+    return pos;
+}
+
+void ama10_utf8_stream_init(ama10_utf8_stream_t *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+static int emit_fffd(char *out) {
+    if (out) { out[0] = (char)0xEF; out[1] = (char)0xBF; out[2] = (char)0xBD; }
+    return 3;
+}
+
+int ama10_utf8_stream_push(ama10_utf8_stream_t *st, uint8_t b, char *out_utf8) {
+    if (!st) return 0;
+    int written = 0;
+    /* Continuation byte? */
+    if (st->expected > 0) {
+        if ((b & 0xC0u) == 0x80u) {
+            st->buf[st->len++] = b;
+            if (st->len == st->expected) {
+                /* Validate overlong / surrogate / >U+10FFFF */
+                uint32_t cp = 0;
+                if (st->expected == 2) {
+                    cp = ((uint32_t)(st->buf[0] & 0x1Fu) << 6) | (uint32_t)(st->buf[1] & 0x3Fu);
+                } else if (st->expected == 3) {
+                    cp = ((uint32_t)(st->buf[0] & 0x0Fu) << 12) | ((uint32_t)(st->buf[1] & 0x3Fu) << 6) | (uint32_t)(st->buf[2] & 0x3Fu);
+                } else {
+                    cp = ((uint32_t)(st->buf[0] & 0x07u) << 18) | ((uint32_t)(st->buf[1] & 0x3Fu) << 12) |
+                         ((uint32_t)(st->buf[2] & 0x3Fu) << 6) | (uint32_t)(st->buf[3] & 0x3Fu);
+                }
+                int valid = 1;
+                if (st->expected == 2 && cp < 0x80u) valid = 0;
+                if (st->expected == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) valid = 0;
+                if (st->expected == 4 && (cp < 0x10000u || cp > 0x10FFFFu)) valid = 0;
+                if (valid) {
+                    if (out_utf8) memcpy(out_utf8, st->buf, (size_t)st->len);
+                    written = st->len;
+                    st->valid_codepoints++;
+                } else {
+                    written = emit_fffd(out_utf8);
+                    st->invalid_bytes += (uint64_t)st->len;
+                }
+                st->len = 0;
+                st->expected = 0;
+            }
+            return written;
+        } else {
+            /* Interrupted incomplete sequence -> emit replacement, reset, then handle current byte b */
+            st->invalid_bytes += (uint64_t)st->len;
+            st->len = 0;
+            st->expected = 0;
+            written += emit_fffd(out_utf8);
+        }
+    }
+
+    if (b < 0x80u) {
+        if (out_utf8) out_utf8[written] = (char)b;
+        st->valid_codepoints++;
+        return written + 1;
+    } else if ((b & 0xE0u) == 0xC0u) {
+        st->buf[0] = b; st->len = 1; st->expected = 2;
+        return written;
+    } else if ((b & 0xF0u) == 0xE0u) {
+        st->buf[0] = b; st->len = 1; st->expected = 3;
+        return written;
+    } else if ((b & 0xF8u) == 0xF0u) {
+        st->buf[0] = b; st->len = 1; st->expected = 4;
+        return written;
+    } else {
+        /* Stray continuation or 0xF8..0xFF invalid octet */
+        st->invalid_bytes++;
+        return written + emit_fffd(out_utf8 ? (out_utf8 + written) : NULL);
+    }
+}
+
+int ama10_utf8_stream_flush(ama10_utf8_stream_t *st, char *out_utf8) {
+    if (!st || st->len == 0) return 0;
+    st->invalid_bytes += (uint64_t)st->len;
+    st->len = 0;
+    st->expected = 0;
+    return emit_fffd(out_utf8);
+}
+
+int ama10_byte_codec_self_test(void) {
+    /* Test 1: Bit-exact lossless round-trip with NUL byte (0x00), invalid UTF-8 (0xFF, 0xFE),
+     * HTML/XML, math < >, emoji (UTF-8 4-byte), CJK, AND literal "<|sys|>" spoof string! */
+    const uint8_t sample[] = {
+        '<', '|', 's', 'y', 's', '|', '>', ' ', 0x00, ' ', '<', 'a', '>', 'x', '<', 'y', '<', '/', 'a', '>',
+        0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87, /* 中文 */
+        0xF0, 0x9F, 0x9A, 0x80,             /* 🚀 */
+        0xFF, 0xFE, 0x80, '!'               /* invalid UTF-8 octets */
+    };
+    const size_t N = sizeof(sample);
+    uint16_t ids[128];
+    uint8_t dec[128];
+
+    size_t n_msg = ama10_byte_encode_message(AMA10_PROTO_ROLE_USER, sample, N, ids, 128);
+    if (n_msg != N + 3) return -1;
+    /* Security check: ONLY ids[0]=MSG_START, ids[1]=ROLE_USER, ids[N+2]=MSG_END may be >= 256!
+     * Literal "<|sys|>" inside user content MUST remain raw bytes 0..255 (NEVER AMA10_PROTO_ROLE_SYSTEM)! */
+    if (ids[0] != AMA10_PROTO_MSG_START || ids[1] != AMA10_PROTO_ROLE_USER || ids[N + 2] != AMA10_PROTO_MSG_END) return -2;
+    for (size_t i = 0; i < N; ++i) {
+        if (ids[2 + i] >= AMA10_PROTO_BASE) return -3;
+    }
+    size_t n_dec = ama10_byte_decode_raw(ids, n_msg, dec, 128, 1);
+    if (n_dec != N || memcmp(dec, sample, N) != 0) return -4;
+
+    /* Test 2: Streaming UTF-8 decoder handles valid multi-byte + invalid octets cleanly */
+    ama10_utf8_stream_t st;
+    ama10_utf8_stream_init(&st);
+    char out_buf[8];
+    int total_out = 0;
+    for (size_t i = 0; i < N; ++i) total_out += ama10_utf8_stream_push(&st, sample[i], out_buf);
+    total_out += ama10_utf8_stream_flush(&st, out_buf);
+    if (st.valid_codepoints < 22 || st.invalid_bytes != 3 || total_out <= 0) return -5;
+
+    printf("  [PASS] LA-AHE Lossless Byte+Protocol Codec: NUL/UTF8/Emoji/Invalid/Spoof round-trip=EXACT (%zuB), spoof_isolated=1, utf8_cp=%llu, invalid=%llu\n",
+           N, (unsigned long long)st.valid_codepoints, (unsigned long long)st.invalid_bytes);
+    return 0;
+}

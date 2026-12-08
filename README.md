@@ -1,9 +1,12 @@
 # AMA-10: 100% Pure C11 Frontier MoE · Loop · BDH · OpenCL · 1M-Context Multimodal Engine
 
-**[English](README.md) | [简体中文](README_zh.md)**
+**[English](README.md) | [简体中文](README_zh.md) | [Phase-4/4.5 Live Research Report (2026-12-08)](docs/PHASE4_PROGRESS_REPORT.md)**
 
 > **Crafted from scratch with sincerity and craftsmanship by developer [`toewpq`](https://github.com/jsw-teams) and collaborator `Antigravity`.**
 > Zero third-party pretrained weights. Zero Python inside `src/`. Zero `nvcc`. Built, trained, audited, and benchmarked live on a single **6 GB NVIDIA RTX 4050 Laptop GPU (`sm_89`, `6,140 MiB`)** plus **Intel Iris Xe iGPU (Pure C11 OpenCL)**.
+
+> **Live Phase-4.5 Research Snapshot (`2026-12-08`, Source-Only Sync — No Weights Uploaded Yet):**
+> Ongoing large-scale pretraining has scaled our Pure C11 engine natively to **`1.034B` Multimodal Sparse `Top-2/13 MoE`** (`P_core=1,031.98M`, `P_active=201.51M`, `P_legacy_unused=0`) running at **`5,187–5,320 tok/s` (`B=4, T=512, GA=64`, `5,892 MB` train / `3,610.5 MB` eval VRAM, `<190 MB` RAM)** on a 6 GB RTX 4050, fed by a **`1.15B+`-RefToken** globally deduplicated sliding warehouse. At **`175.00M` fresh zero-repetition tokens** (continuing past `178M+`), locked holdouts reached new records across every metric: **`wt_ppl = 41.25`**, **`ml_5lang_ppl = 44.08`** (`EN=37.29, ZH=66.38, JA=64.71, ES=32.89, FR=31.60`), **`oasst_ppl = 19.49`**, **`AbnEOS = 0.0%`**, plus Native Pure C11 GPU LA-AHE `20.36M` **`ValBPB = 2.8388`**. Full unvarnished curves, engineering diffs & open gaps: **[`docs/PHASE4_PROGRESS_REPORT.md`](docs/PHASE4_PROGRESS_REPORT.md)**. (Historical released weights below remain `R-12B` until `1.034B` completes full Section 16 + `lm-eval` acceptance.)
 
 ---
 
@@ -136,23 +139,75 @@ print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
 
 ---
 
-## 5. Build & Run Pure C11 Engine From Source
+## 5. Phase-II Autonomous Research: NeDO · EwokOS · LA-AHE (`2026-12-07` — Pure C11 + Controlled Audits)
+
+> **Epistemic Boundary**: All public benchmark scores in Section 0 & Section 4 remain strictly measured on the released `v1.1-r12b` weights (`ama10_best.bin`). The Phase-II systems, learned-optimization, and LA-AHE results below were newly implemented in Pure C11 [`src/`](src/) (`0` warnings, `SRC_PY=0`) and verified via independent controlled ablations & finite-difference checks.
+
+### 5.1 NeDO Learned Optimization & EwokOS Low-Resource Runtime (`Pure C11`)
+- **Exact Arbitrary-`K` Generic BPTT & Dynamic Top-`K` MoE (`PART 1 & 6`, [`ama10_model.c`](src/model/ama10_model.c), [`ama10_gpu_kernels.c`](src/kernels/ama10_gpu_kernels.c))**:
+  - Replaced hardcoded `Loop=2` backward with checkpointed generic `K = 1..8` BPTT + strict causal training guard (`in_train_accum` disables global `rel_dH` stop) + general `1 <= K_e <= E` MoE router Jacobian.
+  - Strict FP32 Finite-Difference check (`exp_stage1_verify.exe`): **`K=1: E_g=2.72e-3`, `K=2: 3.66e-3`, `K=3: 2.87e-3`, `K=4: 3.77e-3`**, **`TopK=1/3: 3.91e-3`, `TopK=3/3: 4.29e-3` (`EXACT_PASS`)**.
+- **Pure C11 NeDO Causal Cross-Step Latent RSI Controller (`PART 2`, `--nedo-ctrl`)**:
+  - Controlled 3-seed ablation (`A..E`, scalar/grouped/channel) proved scalar cross-step control beats per-channel (`D:scalar 7.8006 < D:grouped 7.8299 < D:channel 7.8863`) and beats fixed `alpha=0.30` (`7.8425 ± 0.0925`) with **`E:scalar = 7.7874 ± 0.0773 (-0.055 nats)`** and **`C:scalar = 7.7925 ± 0.0363` (`2.5×` lower variance)**; causal proxy-gradient `Q_psi` improved **`100%`** of unseen batches at `eta=0.10` (`dL=-0.0266`, honest degradation at `eta=0.50: +0.1844`).
+  - Implemented directly on GPU in Pure C11 (`k_nedo_step_fwd` / `k_nedo_step_bwd`) with **`5.72e-09` step-0 equivalence to `0.30`** and **exact Extended-State BPTT FD `E_g = 2.107e-04` (`K=3`, `EXACT_PASS`)**; verified live on `276.9M` `Loop=2 (24L)` training at **`2,085 tok/s` (`5,002 / 6,140 MB` VRAM, `composite = 0.7109`, `math=1.000`, `code=1.000`)**.
+- **EwokOS-Inspired GPU-Resident Decode & VMM Lifecycle (`PART 7`, [`ama10_gpu_kernels.c`](src/kernels/ama10_gpu_kernels.c), [`ama10_vmm.c`](src/memory/ama10_vmm.c))**:
+  - Added fused QKV decode GEMV (`k_qkv_gemv_bf16`), **zero-D2H GPU-resident Top-`K` MoE decode**, and **loop-aware phase-indexed KV-Cache** (`+0 MB` at `Loop=1`, `+20 MB` at `Loop=2`, `+38 MB` at `Loop=3`):
+    - **`Loop=1 (16L)`**: `155.7 ->` **`229.4 tok/s`** (**`+47.3%`** over previous KV-cache, `2.59×` vs `O(T^2)`, exact token parity).
+    - **`Loop=2 (24L)`**: **`171.6 tok/s`** (**`2.78×`** speedup, faster than old `Loop=1`!).
+    - **`Loop=3 (32L)`**: **`140.1 tok/s`** (**`3.13×`** speedup).
+  - Added VMM DMA pin/event guard (`owner_count == 0 && pending_events == 0`), **16 MB chunked streaming weight lerp** (eliminating `1.1 GB` peak malloc), and **full RSI Rollback Transaction `Omega_t`** (`theta + 8-bit AdamW + opt_step + BDH + RNG + cursor`, bit-exact `0.00e+00` restore) + exhaustive `argmax` alpha search.
+- **BDH Local Plasticity, Lazy Decay Fix, Coarse Query & Direct Fusion (`PART 3 & 4`, [`ama10_bdh.c`](src/runtime/ama10_bdh.c))**:
+  - Fixed `dt > 100000` zeroing bug (`decay=0.99999 @ dt=100001 -> 0.367874, err=0.00e+00`).
+  - Added **C11 NeDO Adaptive Local Plasticity** (breaking the stability-plasticity frontier: `1-shot MSE = 0.00001`, `fact revision = 0.9994`, AND highest `200-step retention = 0.8274` vs `0.7951–0.8083` fixed Delta) and **2-Level Coarse-Cluster Index** (**`2.51×–2.74×` faster** full query across `N=1K..16K`, `32-fact cos = 0.9794–0.9983`).
+  - Verified **Direct In-Forward BDH Gated Fusion (`Delta L_M = +5.2889 nats`, `Acc 3.37% -> 98.88%`)** and **Causal Value Head `V_psi` Stopping (`98.93%` at `1.35 avg loops` vs `2.58` for naive `rel_dH` — `1.91×` fewer loops!)**.
+- **Weight Optimizer, Differentiable Physics `G(X)` & OpenCL Audit (`PART 5.1, 7.6, 8`)**:
+  - 3-seed weight optimizer study: **`Muon-Hybrid (NS-5)` (`7.4544 ± 0.0236`, `ppl 1727`)** beat both equal-step `AdamW` (`7.8654`, `ppl 2606`) AND equal-wall-clock 590-step `AdamW` (`7.7408`, `ppl 2300`, **`-24.9%` PPL**); simple `NeDO-Scale AdamW` gave only marginal `-0.029 nats` with higher variance (`±0.054`).
+  - Self-supervised differentiable physics `G(X)` (Route B, zero teacher trajectories): **`AMA-10 NeDO Physics (K=4)`** matched `GD (K=20)` single-step energy (`G=0.984`) at **`4.1×` speedup (`4.75 vs 19.46 ms`)**, while honestly noting slight 10-step closed-loop rollout overshoot (`19.38` vs `18.03` without multi-step unrolling).
+  - OpenCL vs strict FP32 cuBLAS (`1024^3`): CUDA `5,835.6 GF/s`, RTX 4050 OCL `2,114.7 GF/s` (`R=0.362, fp16=0, sg=0`), Intel Iris Xe OCL `463.1 GF/s` (`R=0.079, fp16=1, sg=1, max_err=8.05e-7`).
+
+### 5.2 LA-AHE: Adaptive Hierarchical Byte Encoding & Autonomous Semantic Cognition
+- **Pure C11 Lossless Byte + Disjoint Trusted Protocol Codec ([`ama10_runtime.c`](src/runtime/ama10_runtime.c)) & LA-AHE Engine ([`ama10_laahe.c`](src/runtime/ama10_laahe.c))**:
+  - Separates raw bytes (`0..255`, NUL/UTF-8/Emoji/invalid-octet lossless `Decode(Encode(x)) == x`) from disjoint trusted protocol IDs (`256..319`), eliminating the `<|sys|>` prompt-spoofing hijack observed on legacy `v1.1-r12b`.
+  - Pure C11 LA-AHE engine implements H-Net Cosine Router + `L_ratio`, EwokOS compact CSR packing (`U_batch`), exact Causal EMA Dechunking (Forward, Reverse-Mode BPTT `FD E_g = 1.39e-04`, and bit-exact Streaming `err = 0.00e+00`), low-rank Sherman-Morrison ByteFlow coding-rate increment, and FP32 multi-label Bernoulli JS divergence.
+- **Controlled `A00..A16` Findings (`MEASURED` on Real Multilingual/Dialect/Code/Math UTF-8 Bytes)**:
+  - **Mathematical Certifications**: Prefix Invariance **`0.00e+00`** across all 6 chunkers, Streaming Parity **`1.49e-07`**, Smooth EMA BPTT FD **`E_g = 6.459e-08` (`EXACT_PASS`)**.
+  - **Label Dropout (`A01`)**: `p = 50%–75%` eliminated tag dependency (**`R_dep: 11.3% -> 0.0%`**, `D_tag = 0.0pp`) and lifted plain-prompt accuracy **`43.8% -> 50.0%`**.
+  - **Unified BPB Matrix (Equal Raw Bytes `491 KB`, Random Init)**: **`A12 Joint All Boundaries (H-Net + Bernoulli JS + ByteFlow + BLT Entropy)`** achieved the **#1 best byte-level BPB (`4.7066`)**, beating uncompressed Pure Byte (`A05 = 4.7368`), Fixed Patch (`A06 = 4.8742`), H-Net (`A07 = 4.8004`), ByteFlow (`A10 = 4.7290`), and BLT (`A11 = 4.7760`) at **`1.84×` lower FLOPs/byte (`4.86 vs 8.92 MF/B`, `R=4.44`, `U_b=0.81`)** with positive gradient alignment (`cos(lm,rat)=+0.09, cos(lm,sem)=+0.13`). (Honest boundary: at tiny `491 KB` scale, pretrained BPE `A00` still starts lower at `3.3563` BPB due to baked merge statistics, but exhibits `5.2×` EN-vs-Hakka/Code disparity and spoof vulnerability; Stage-1 `A16` Bolmo retrofitting on frozen `v1.1-r12b` reached `5.04 BPB` in 200 steps and requires full Stage-2 joint unfreezing at scale.)
+
+### 5.3 Phase-3: Unified Native Architecture Scaling, Pure C11 GPU Muon & LA-AHE (`2026-12-07`)
+- **Pure C11 GPU Production Integrations (`src/`, `SRC_PY=0`, `0` Compiler Warnings, All 9 C11 Self-Tests PASS in `9.5s`)**:
+  - **Pure C11 GPU Muon-Hybrid NS-5 (`--muon --muon-nedo-scale`, [`ama10_gpu_kernels.c`](src/kernels/ama10_gpu_kernels.c), [`ama10_model.c`](src/model/ama10_model.c))**: Exact nonlinear 8-bit AdamW slice codebook + 5-step quintic Newton-Schulz via cuBLAS right-Gram trick (`19×` fewer SwiGLU FLOPs) with **`+0.0 MB` extra VRAM** (reusing `m->logits`, `5,000.5 / 6,140 MB` on `276.9M`). Controlled C11 benchmark on real AMA-10 tokens: **`Muon+NeDO-Scale` (`val_ppl 3367.5`) beat equal-step `8-bit AdamW` (`3707.3`, `-9.2%`) and 200-step `AdamW` (`3933.6`, `-14.4%`)** with bit-exact `Omega_t` rollback (`restore_diff=0.00e+00`, `post_step_w_diff=1.49e-08`).
+  - **Pure C11 Native GPU LA-AHE Engine (`--mode laahe`, [`ama10_laahe_gpu.h`](src/include/ama10_laahe_gpu.h), [`ama10_laahe_gpu.c`](src/model/ama10_laahe_gpu.c))**: End-to-end byte+protocol (`V=320`) causal conv -> `A12` dynamic boundary router -> CSR chunking -> `K=2` recursive causal transformer core -> exact reverse-mode BPTT Causal EMA Dechunking -> Muon NS-5 on RTX 4050 (`prefix_diff = 2.09e-07`, `FD_Eg = 2.31e-03`). Trained `3.56M` from scratch on real `16.50 MB` multilingual UTF-8 in **`25.4s`** (`88,973 B/s`, `1,456 MB` VRAM) -> **`Locked Holdout BPB = 3.3282`** (`R=4.34`, `TTFT=2.10 ms`, `488.4 Bytes/s`).
+  - **Causal Value Stopping `V_psi` (`--value-stop`) & Disjoint Dev/Locked-Test RSI**: Integrated into Pure C11 decode and RSI trust-region selection (`ama10_main.c`).
+- **Controlled Phase-3 Research Results (`MEASURED`, Honest Positive & Negative Findings)**:
+  - **Multi-Step Unrolled Self-Supervised Physics `G(X)` (`H=1..16`, zero teacher solver)**: Completely solved 20-step closed-loop rollout overshoot — **`H=16` reached `20st_G = 5.82`** (`41.2×` lower energy than `H=1` `239.58`, **`3.72×` lower than `GD K=20` `21.65`**, `3.64×` lower penetration, **`3.64×` faster `105.6 vs 384.1 ms`**).
+  - **LA-AHE Scaling Law (`0.5 -> 15.0 MB` zero-repetition real UTF-8)**: `gap(A12 - A00 BPE)` more than halved (`+1.6483 -> +0.7769 BPB`, power-law exponent `alpha=0.121` vs `0.064`); at equal compute (`57.76 TFLOPs`), **`A12 (4.0327)` led all byte models** (`A07 4.0569`, `A05 4.1105`, `1.81×` fewer FLOPs than `A05`); at equal wall-clock (`115.1s`), `A07 H-Net (3.4325, 1.44× faster than Pure Byte)` beat Python `A12 (3.6703)`, confirming production routing should stay fused in C11 GPU kernels.
+  - **Joint Compute Budget `Q(R, K)`**: Under Pure Byte's budget (`6.98M FLOP/B`), `LA-AHE (R=4, K=1)` cuts compute `1.71×` (`4.07M`), and reinvesting savings into `LA-AHE+NeDO (R=4, K=2)` (`5.63M`) improves algorithmic reasoning (`AlgBPB 2.7717 -> 2.7473`), while over-compressing (`R=6`) degrades both.
+  - **276.9M Causal `Q_psi`, `V_psi`, and Real NL BDH Fact Revision**: `Q_psi` reached `Pearson_r=+0.4642, SignAcc=87.5%` across 4 domains; `V_psi` cleanly separated `Easy=1.00` vs `Hard=2.10` loops with zero labels; **readout-level (`h_final_norm`) zero-shot BDH fusion** across 24 unseen EN/ZH/Cross-lingual revisions yielded `Hebbian Append (-0.143) < Base (+0.254) < Fixed-Delta (+0.301) < NeDO Adaptive (+0.611, 2.41× margin)` (resolving the Layer-4 frozen-backbone bottleneck `41.7%`).
+  - **276.9M Phase-3 Candidate Acceptance Gate**: Training `ama10_cand_p3_muon` with `Muon NS-5 + NeDO Loop=2 + 50% Label Dropout FormatSpread + 2-Round Disjoint RSI` lifted plain-prompt `Q_plain` **`0.0% -> 20.8% (+20.8 pp)`** (`R_dep 100.0% -> 66.7%`), improved Hakka BPB (`3.097 -> 3.088`), `ARC-E norm` (`37.25% -> 37.84%`), `LAMBADA` (`12.09% -> 12.42%`), and all 3 Locked-Test RSI holdouts (`2/2` promoted). However, because `muon_lr_mult=8.0x` on a converged checkpoint slightly regressed overall Macro BPB (`2.2532 -> 2.2746`), 6-bench mean (`34.58% -> 34.13%`), and open-ended fluency, **the protected baseline `v1.1-r12b` (`ama10_best.bin`, SHA256 `a1caf667bbcc9475...`) remains untouched and active**.
+
+---
+
+## 6. Build & Run Pure C11 Engine From Source
 
 Requires `gcc` (MinGW-w64 on Windows or GCC/Clang on Linux) and NVIDIA CUDA 12 runtime libraries (`nvcuda.dll`, `cublas64_12.dll`, `nvrtc64_120_0.dll`) — or OpenCL 1.2+ for `ama10_opencl.c`. Zero `nvcc`, zero Python in `src/`:
 
 ```powershell
 mingw32-make -C src all
 
-# Full Pure C11 self-test (BDH + 1M VMM + physical shrink), live spot-checks & multimodal audit
+# Full Pure C11 self-test (all 9 checks: ggml_gallocr + BDH + Byte Codec + CPU/GPU LA-AHE + 1M VMM)
 .\src\build\ama10_engine.exe --resume --ckpt runs/ama10_data/ama10_best.bin --test --spot-only --multimodal
 
-# Adaptive Looped Latent Depth (24 effective layers, 0 MB extra weight VRAM)
-.\src\build\ama10_engine.exe --resume --ckpt runs/ama10_data/ama10_best.bin --think-loops 2 --spot-only
+# Adaptive Looped Latent Depth + Pure C11 NeDO Controller + Causal Value Stopping + Muon-Hybrid NS-5
+.\src\build\ama10_engine.exe --resume --ckpt runs/ama10_data/ama10_best.bin --think-loops 2 --nedo-ctrl --value-stop 0.15 --spot-only
+
+# Native Pure C11 GPU Byte-Level LA-AHE (A12 + K=2 + Muon NS-5) Training & Streaming Generation
+.\src\build\ama10_engine.exe --mode laahe --test --laahe-bytes runs/ama10_data/laahe_utf8_p3.txt --laahe-steps 1000 --laahe-out runs/ama10_data/ama10_laahe_a12_p3.bin
 ```
 
 ---
 
-## 6. Roadmap (Active Phase-2)
+## 7. Roadmap (Next Scaling Cycle)
 
-- **Multi-Hundred-Million-Token Continuous Pretraining (`Shard-3` / `PT6+`)**: Expanding fresh pretraining beyond `150M+` tokens with deep, multi-paragraph global multilingual corpora (German, Russian, Korean, Arabic, Portuguese, Hindi, Vietnamese, Indonesian, etc.) and authentic multi-paragraph Chinese regional dialect texts (Cantonese, Wu/Shanghainese, Minnan, Sichuanese, Hakka, Northeastern) — moving far beyond short phrase translation.
-- **Persistent BDH + Cross-Lingual `L_align` Runtime Consolidation**: Integrating the trained `0.20M` InfoNCE `L_align` adapter natively in Pure C11 for cross-lingual long-term associative memory recall and continuous surprise-gated usage consolidation.
+- **Large-Scale Fresh Pretraining (`Shard-3` / `PT6+`) with Calibrated Muon-Hybrid (`1–2×` fine-tune LR, `6–8×` pretrain LR) & Label Dropout (`p=50%`)**: Scaling fresh pretraining beyond `150M+` tokens with deep multi-paragraph global multilingual & Chinese regional dialect corpora while eliminating FormatSpread tag dependency without hurting open-ended fluency.
+- **Multi-Hundred-MB Native Pure C11 GPU LA-AHE (`A12`) Scaling**: Scaling `ama10_laahe_gpu.c` (`D=512..768`) past `50 MB -> 500 MB+` raw UTF-8 streams to close the remaining byte-vs-BPE BPB crossover.

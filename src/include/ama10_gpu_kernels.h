@@ -47,6 +47,39 @@ typedef struct {
     CUfunction moe_sparse_bwd_prep;
     /* Incremental O(T) Single-Token KV-Cache GQA Decode Kernel (PART 10 Edge Speedup!) */
     CUfunction attn_decode_step;
+    /* GPU-Side Rel-Delta Reduction & Vector Scale (PART 1 Generic BPTT + PART 7.1 Zero-Copy!) */
+    CUfunction rel_delta_sq;
+    CUfunction scale_f32;
+    /* PART 7.3 & 7.4: GPU-Resident Sparse Top-K MoE Decode & EwokOS-Inspired Fused QKV GEMV (Zero D2H Sync!) */
+    CUfunction qkv_gemv_f32;
+    CUfunction qkv_gemv_bf16;
+    CUfunction moe_decode_gate_up_f32;
+    CUfunction moe_decode_gate_up_bf16;
+    CUfunction moe_decode_down_f32;
+    CUfunction moe_decode_down_bf16;
+    /* PART 2.2/2.3: NeDO Causal Per-Token Cross-Step Controller + Exact Extended-State BPTT! */
+    CUfunction nedo_step_fwd;
+    CUfunction nedo_step_bwd;
+    /* PART 3.4: Direct In-Forward BDH Gated Hidden-State Fusion */
+    CUfunction bdh_gated_fuse_fwd;
+    /* Phase-3 Section 5: Pure C11 GPU Muon-Hybrid NS-5 (Zero-Extra-VRAM 8-bit Momentum Reuse!) */
+    CUfunction adamw_8bit_slice;
+    CUfunction muon_nesterov_prep;
+    CUfunction axpby_f32;
+    CUfunction muon_apply_wd;
+    CUfunction scale_by_inv_sqrt;
+    /* Phase-4 Section 15: sm_89 BF16 Tensor Core Batched Attention Kernels (8-10x Faster Attention!) */
+    CUfunction attn_pack_qkv_bf16;
+    CUfunction attn_softmax_fwd_bf16;
+    CUfunction attn_unpack_o_f32;
+    CUfunction attn_pack_bwd_bf16;
+    CUfunction attn_softmax_bwd_bf16;
+    CUfunction attn_unpack_dqkv_f32;
+    /* Phase-4.5: True 1.00B Multimodal Top-2/12 MoE BF16-SR Resident + Chunked 8-bit AdamW Kernels */
+    CUfunction embed_fwd_bf16;
+    CUfunction bf16_to_f32;
+    CUfunction accum_f32_to_bf16;
+    CUfunction adamw_8bit_bf16_sr;
 } ama10_gpu_kernels_t;
 
 int ama10_gpu_kernels_init(ama10_cuda_ctx_t *ctx, ama10_gpu_kernels_t *k);

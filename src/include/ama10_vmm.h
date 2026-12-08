@@ -28,7 +28,17 @@ typedef struct {
     int num_pages;
     CUmemGenericAllocationHandle page_handles[AMA10_VMM_MAX_PAGES];
     size_t page_sizes[AMA10_VMM_MAX_PAGES];
+    /* PART 7.5 EwokOS-inspired Resource Lifecycle: Release(b) = (owner_count == 0) && (pending_events == 0) */
+    int owner_count;
+    int pending_events;
 } ama10_vmm_arena_t;
+
+/* Resource ownership & async event pinning (PART 7.5) */
+void ama10_vmm_pin(ama10_vmm_arena_t *a);
+void ama10_vmm_unpin(ama10_vmm_arena_t *a);
+void ama10_vmm_event_begin(ama10_vmm_arena_t *a);
+void ama10_vmm_event_end(ama10_vmm_arena_t *a);
+int  ama10_vmm_can_release(const ama10_vmm_arena_t *a);
 
 /* Reserve virtual address range (0 physical VRAM until committed!) */
 int ama10_vmm_arena_init(ama10_vmm_arena_t *a, int device_id, size_t max_va_bytes);

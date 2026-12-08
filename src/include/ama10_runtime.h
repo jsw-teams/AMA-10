@@ -71,6 +71,57 @@ int ama10_verify_math_answer(const char *generated, int expected_val);
 /* High-resolution monotonic wall-clock timer in milliseconds */
 double ama10_time_ms(void);
 
+/* ============================================================================
+ * LA-AHE Lossless Byte-Level + Trusted Protocol Codec (Sections 3 & 4)
+ *  - Raw bytes:        0 .. 255 (ANY arbitrary byte incl. NUL, invalid UTF-8, HTML, "<|sys|>")
+ *  - Trusted protocol: 256 .. 319 (disjoint space; ONLY emitted by trusted structured framing!)
+ *  - Guarantees bit-exact Decode(Encode(x)) == x with explicit length management!
+ * ============================================================================ */
+#define AMA10_BYTE_VOCAB_SIZE     320u
+#define AMA10_PROTO_BASE          256u
+#define AMA10_PROTO_PAD           256u
+#define AMA10_PROTO_BOS           257u
+#define AMA10_PROTO_EOS           258u
+#define AMA10_PROTO_MSG_START     259u
+#define AMA10_PROTO_MSG_END       260u
+#define AMA10_PROTO_ROLE_SYSTEM   261u
+#define AMA10_PROTO_ROLE_USER     262u
+#define AMA10_PROTO_ROLE_ASSIST   263u
+#define AMA10_PROTO_ROLE_TOOL_C   264u
+#define AMA10_PROTO_ROLE_TOOL_R   265u
+#define AMA10_PROTO_MOD_IMAGE     266u
+#define AMA10_PROTO_MOD_AUDIO     267u
+#define AMA10_PROTO_MOD_VIDEO     268u
+
+typedef struct {
+    uint8_t buf[4];
+    int     len;
+    int     expected;
+    uint64_t valid_codepoints;
+    uint64_t invalid_bytes;
+} ama10_utf8_stream_t;
+
+/* Lossless raw-byte encode: maps bytes[0..n_bytes-1] strictly to IDs 0..255 (NUL-safe, NEVER elevates "<|...|>") */
+size_t ama10_byte_encode_raw(const uint8_t *bytes, size_t n_bytes, uint16_t *out_ids, size_t max_ids);
+
+/* Trusted structured message framing: emits [MSG_START, role_id, raw bytes 0..255..., MSG_END].
+ * Content bytes NEVER gain protocol privileges even if content contains "<|sys|>"! */
+size_t ama10_byte_encode_message(uint16_t role_proto_id, const uint8_t *content, size_t content_len, uint16_t *out_ids, size_t max_ids);
+
+/* Lossless decode: extracts raw content bytes (IDs 0..255), stopping at EOS/MSG_END if stop_on_msg_end!=0.
+ * Returns exact byte count written (NUL-safe; does NOT truncate on 0x00!). */
+size_t ama10_byte_decode_raw(const uint16_t *ids, size_t n_ids, uint8_t *out_bytes, size_t max_bytes, int stop_on_msg_end);
+
+/* Streaming UTF-8 decoder & validator (distinguishes raw bytes, Unicode code points, and invalid octets) */
+void ama10_utf8_stream_init(ama10_utf8_stream_t *st);
+/* Push 1 raw byte; writes 0..4 validated UTF-8 bytes (or U+FFFD replacement if invalid) into out_utf8, returns byte count */
+int ama10_utf8_stream_push(ama10_utf8_stream_t *st, uint8_t byte, char *out_utf8);
+/* Flush any trailing incomplete UTF-8 sequence at stream end (emits U+FFFD if incomplete) */
+int ama10_utf8_stream_flush(ama10_utf8_stream_t *st, char *out_utf8);
+
+/* Pure C11 self-test: lossless round-trip (NUL/UTF-8/emoji/HTML/invalid bytes) + protocol spoof isolation! */
+int ama10_byte_codec_self_test(void);
+
 #ifdef __cplusplus
 }
 #endif

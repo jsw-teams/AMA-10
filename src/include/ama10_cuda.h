@@ -76,6 +76,7 @@ typedef struct {
 /* Initialize CUDA 12 Driver + cuBLAS + NVRTC on GPU device_id */
 int ama10_cuda_init(ama10_cuda_ctx_t *ctx, int device_id);
 void ama10_cuda_shutdown(ama10_cuda_ctx_t *ctx);
+void ama10_cuda_set_fp32_strict(ama10_cuda_ctx_t *ctx, int strict_fp32);
 
 /* Hardware memory info straight from nvcuda.dll (cuMemGetInfo_v2) */
 int ama10_cuda_mem_info(size_t *free_bytes, size_t *total_bytes);
@@ -88,6 +89,8 @@ int ama10_cuda_memcpy_h2d(CUdeviceptr dst, const void *src, size_t nbytes);
 int ama10_cuda_memcpy_d2h(void *dst, CUdeviceptr src, size_t nbytes);
 int ama10_cuda_memcpy_d2d(CUdeviceptr dst, CUdeviceptr src, size_t nbytes);
 int ama10_cuda_memset_d8(CUdeviceptr dst, uint8_t val, size_t nbytes);
+int ama10_cuda_memcpy_d2d_async(ama10_cuda_ctx_t *ctx, CUdeviceptr dst, CUdeviceptr src, size_t nbytes);
+int ama10_cuda_memset_d8_async(ama10_cuda_ctx_t *ctx, CUdeviceptr dst, uint8_t val, size_t nbytes);
 
 /* Stream-ordered memory pool alloc/free/trim (zero Python caching bloat) */
 int ama10_cuda_pool_set_threshold(ama10_cuda_ctx_t *ctx, uint64_t threshold_bytes);
@@ -144,6 +147,19 @@ int ama10_cublas_hgemm_rm(
     CUdeviceptr B_f16, int ldb,
     float beta,
     CUdeviceptr C_f32, int ldc
+);
+
+/* cuBLAS Strided-Batched BF16 Tensor Core GEMM wrapper (C[b,M,N] = alpha*op(A[b])*op(B[b]) + beta*C[b]) */
+int ama10_cublas_hgemm_strided_batched_rm(
+    ama10_cuda_ctx_t *ctx,
+    int trans_a, int trans_b,
+    int M, int N, int K,
+    float alpha,
+    CUdeviceptr A_bf16, int lda, long long stride_a,
+    CUdeviceptr B_bf16, int ldb, long long stride_b,
+    float beta,
+    CUdeviceptr C_f32, int ldc, long long stride_c,
+    int batch_count
 );
 
 #ifdef __cplusplus

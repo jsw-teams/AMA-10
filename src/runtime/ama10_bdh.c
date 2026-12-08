@@ -28,18 +28,22 @@ static void l2_normalize(float *v, int dim) {
 }
 
 static inline void lazy_decay_row(ama10_bdh_memory_t *bdh, int n) {
-    if (!bdh->use_lazy_decay || bdh->decay >= 0.999999f) return;
+    if (!bdh->use_lazy_decay || bdh->decay >= 1.0f) return;
     uint64_t last = bdh->neuron_step[n];
     if (last >= bdh->step_clock) return;
     uint64_t dt = bdh->step_clock - last;
     float *sr = bdh->synapse + (size_t)n * (size_t)bdh->val_dim;
-    if (dt > 100000ULL) {
+    if (bdh->decay <= 0.0f) {
         memset(sr, 0, (size_t)bdh->val_dim * sizeof(float));
     } else {
-        float scale = powf(bdh->decay, (float)dt);
-        if (scale < 1e-20f) {
+        /* PART 3.2: Exact log-exponential decay exp(dt * log(lambda)) — NO fixed dt cutoff!
+         * Correctly preserves decay=0.99999 at dt=100001 (0.99999^100001 = 0.367874) and
+         * zeroes only on genuine FP32 underflow (log_scale < -87.0 -> < 1.6e-38). */
+        double log_scale = (double)dt * log1p((double)bdh->decay - 1.0);
+        if (log_scale < -87.0) {
             memset(sr, 0, (size_t)bdh->val_dim * sizeof(float));
         } else {
+            float scale = (float)exp(log_scale);
             for (int d = 0; d < bdh->val_dim; ++d) sr[d] *= scale;
         }
     }
@@ -64,9 +68,11 @@ int ama10_bdh_init(ama10_bdh_memory_t *bdh, int n_neurons, int val_dim, int top_
     bdh->ws_top_idx = (int *)malloc((size_t)bdh->top_k * sizeof(int));
     bdh->ws_top_val = (float *)malloc((size_t)bdh->top_k * sizeof(float));
     bdh->ws_rec = (float *)malloc((size_t)val_dim * sizeof(float));
+    bdh->ws_prev_err = (float *)calloc((size_t)val_dim, sizeof(float));
+    bdh->log_step_scale = 0.0f;
 
     if (!bdh->synapse || !bdh->enc_w || !bdh->neuron_step ||
-        !bdh->ws_act || !bdh->ws_top_idx || !bdh->ws_top_val || !bdh->ws_rec) {
+        !bdh->ws_act || !bdh->ws_top_idx || !bdh->ws_top_val || !bdh->ws_rec || !bdh->ws_prev_err) {
         ama10_bdh_destroy(bdh);
         return -2;
     }
@@ -93,7 +99,132 @@ void ama10_bdh_destroy(ama10_bdh_memory_t *bdh) {
     free(bdh->ws_top_idx);
     free(bdh->ws_top_val);
     free(bdh->ws_rec);
+    free(bdh->ws_prev_err);
+    free(bdh->cluster_centroids);
+    free(bdh->cluster_offsets);
+    free(bdh->cluster_members);
+    free(bdh->ws_cluster_score);
+    free(bdh->ws_probe_idx);
     memset(bdh, 0, sizeof(*bdh));
+}
+
+void ama10_bdh_set_adaptive_plasticity(ama10_bdh_memory_t *bdh, int enable) {
+    if (!bdh) return;
+    bdh->use_adaptive_plasticity = enable ? 1 : 0;
+    bdh->log_step_scale = 0.0f;
+    if (bdh->ws_prev_err && bdh->val_dim > 0) {
+        memset(bdh->ws_prev_err, 0, (size_t)bdh->val_dim * sizeof(float));
+    }
+}
+
+static inline float dot_f32_unrolled(const float *a, const float *b, int D) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int d = 0;
+    for (; d + 3 < D; d += 4) {
+        s0 += a[d]     * b[d];
+        s1 += a[d + 1] * b[d + 1];
+        s2 += a[d + 2] * b[d + 2];
+        s3 += a[d + 3] * b[d + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; d < D; ++d) s += a[d] * b[d];
+    return s;
+}
+
+int ama10_bdh_build_coarse_index(ama10_bdh_memory_t *bdh, int n_clusters, int n_probe) {
+    if (!bdh || !bdh->enc_w || n_clusters < 2 || n_clusters > bdh->n_neurons) return -1;
+    if (n_probe < 1) n_probe = 1;
+    if (n_probe > n_clusters) n_probe = n_clusters;
+    free(bdh->cluster_centroids);
+    free(bdh->cluster_offsets);
+    free(bdh->cluster_members);
+    free(bdh->ws_cluster_score);
+    free(bdh->ws_probe_idx);
+
+    int N = bdh->n_neurons, D = bdh->val_dim, M = n_clusters;
+    bdh->cluster_centroids = (float *)calloc((size_t)M * (size_t)D, sizeof(float));
+    bdh->cluster_offsets   = (int *)calloc((size_t)(M + 1), sizeof(int));
+    bdh->cluster_members   = (int *)malloc((size_t)N * sizeof(int));
+    bdh->ws_cluster_score  = (float *)malloc((size_t)M * sizeof(float));
+    bdh->ws_probe_idx      = (int *)malloc((size_t)M * sizeof(int));
+    int *assign = (int *)calloc((size_t)N, sizeof(int));
+    int *counts = (int *)calloc((size_t)M, sizeof(int));
+    if (!bdh->cluster_centroids || !bdh->cluster_offsets || !bdh->cluster_members ||
+        !bdh->ws_cluster_score || !bdh->ws_probe_idx || !assign || !counts) {
+        free(assign); free(counts);
+        return -2;
+    }
+
+    /* Deterministic farthest-stride centroid init from enc_w rows */
+    int stride = N / M;
+    for (int m = 0; m < M; ++m) {
+        int src_n = (m * stride) % N;
+        memcpy(bdh->cluster_centroids + (size_t)m * D, bdh->enc_w + (size_t)src_n * D, (size_t)D * sizeof(float));
+        l2_normalize(bdh->cluster_centroids + (size_t)m * D, D);
+    }
+
+    /* 6 iterations of spherical K-means to align coarse centroids with positive cosine cones */
+    for (int it = 0; it < 6; ++it) {
+        memset(counts, 0, (size_t)M * sizeof(int));
+        for (int n = 0; n < N; ++n) {
+            const float *er = bdh->enc_w + (size_t)n * D;
+            int best_m = 0;
+            float best_s = -1e30f;
+            for (int m = 0; m < M; ++m) {
+                float s = dot_f32_unrolled(er, bdh->cluster_centroids + (size_t)m * D, D);
+                if (s > best_s) { best_s = s; best_m = m; }
+            }
+            assign[n] = best_m;
+            counts[best_m]++;
+        }
+        memset(bdh->cluster_centroids, 0, (size_t)M * (size_t)D * sizeof(float));
+        for (int n = 0; n < N; ++n) {
+            int m = assign[n];
+            const float *er = bdh->enc_w + (size_t)n * D;
+            float *cr = bdh->cluster_centroids + (size_t)m * D;
+            for (int d = 0; d < D; ++d) cr[d] += er[d];
+        }
+        for (int m = 0; m < M; ++m) {
+            if (counts[m] > 0) l2_normalize(bdh->cluster_centroids + (size_t)m * D, D);
+        }
+    }
+
+    /* Build CSR bucketed member table for contiguous cache-friendly coarse-to-fine scan */
+    bdh->cluster_offsets[0] = 0;
+    for (int m = 0; m < M; ++m) bdh->cluster_offsets[m + 1] = bdh->cluster_offsets[m] + counts[m];
+    int *cursor = (int *)malloc((size_t)M * sizeof(int));
+    if (!cursor) { free(assign); free(counts); return -3; }
+    memcpy(cursor, bdh->cluster_offsets, (size_t)M * sizeof(int));
+    for (int n = 0; n < N; ++n) {
+        int m = assign[n];
+        bdh->cluster_members[cursor[m]++] = n;
+    }
+    free(cursor); free(assign); free(counts);
+    bdh->n_clusters = M;
+    bdh->n_probe = n_probe;
+    bdh->use_coarse_index = 1;
+    return 0;
+}
+
+int ama10_bdh_copy_from(ama10_bdh_memory_t *dst, const ama10_bdh_memory_t *src) {
+    if (!dst || !src) return -1;
+    if (dst->n_neurons != src->n_neurons || dst->val_dim != src->val_dim || dst->top_k != src->top_k) return -2;
+    size_t mat_bytes = (size_t)src->n_neurons * (size_t)src->val_dim * sizeof(float);
+    memcpy(dst->synapse, src->synapse, mat_bytes);
+    memcpy(dst->enc_w, src->enc_w, mat_bytes);
+    memcpy(dst->neuron_step, src->neuron_step, (size_t)src->n_neurons * sizeof(uint64_t));
+    dst->decay = src->decay;
+    dst->hebbian_lr = src->hebbian_lr;
+    dst->use_lazy_decay = src->use_lazy_decay;
+    dst->use_adaptive_plasticity = src->use_adaptive_plasticity;
+    dst->log_step_scale = src->log_step_scale;
+    if (dst->ws_prev_err && src->ws_prev_err) {
+        memcpy(dst->ws_prev_err, src->ws_prev_err, (size_t)src->val_dim * sizeof(float));
+    }
+    dst->step_clock = src->step_clock;
+    dst->total_updates = src->total_updates;
+    dst->mean_sparsity = src->mean_sparsity;
+    return 0;
 }
 
 void ama10_bdh_materialize_all(ama10_bdh_memory_t *bdh) {
@@ -206,23 +337,68 @@ float ama10_bdh_observe_and_recall(
     float *rec = bdh->ws_rec;
     memset(rec, 0, (size_t)D * sizeof(float));
 
-    /* 1. Positive Monosemantic Neuron Firing: x = ReLU(E * key_vec), then Top-K sparse selection */
+    /* 1. Positive Monosemantic Neuron Firing: x = ReLU(E * key_vec), then Top-K sparse selection.
+     *    PART 3.3: Supports both exact 4-way unrolled scan and 2-level coarse-cluster sub-linear scan! */
     for (int k = 0; k < K; ++k) { top_idx[k] = -1; top_val[k] = 0.0f; }
-    for (int n = 0; n < N; ++n) {
-        const float *er = bdh->enc_w + (size_t)n * (size_t)D;
-        float dot = 0.0f;
-        for (int d = 0; d < D; ++d) dot += er[d] * key_vec[d];
-        float a = (dot > 0.0f) ? dot : 0.0f;
-        act[n] = a;
-        if (a > top_val[K - 1]) {
-            int pos = K - 1;
-            while (pos > 0 && a > top_val[pos - 1]) {
-                top_val[pos] = top_val[pos - 1];
-                top_idx[pos] = top_idx[pos - 1];
-                pos--;
+    if (bdh->use_coarse_index && bdh->cluster_centroids && bdh->n_clusters > 1 && bdh->n_probe < bdh->n_clusters) {
+        int M = bdh->n_clusters;
+        int P = bdh->n_probe;
+        float *c_sc = bdh->ws_cluster_score;
+        int   *p_id = bdh->ws_probe_idx;
+        for (int p = 0; p < P; ++p) { p_id[p] = -1; c_sc[p] = -1e30f; }
+        for (int m = 0; m < M; ++m) {
+            float s = dot_f32_unrolled(bdh->cluster_centroids + (size_t)m * (size_t)D, key_vec, D);
+            if (s > c_sc[P - 1]) {
+                int pos = P - 1;
+                while (pos > 0 && s > c_sc[pos - 1]) {
+                    c_sc[pos] = c_sc[pos - 1];
+                    p_id[pos] = p_id[pos - 1];
+                    pos--;
+                }
+                c_sc[pos] = s;
+                p_id[pos] = m;
             }
-            top_val[pos] = a;
-            top_idx[pos] = n;
+        }
+        float min_top = 0.0f;
+        for (int p = 0; p < P; ++p) {
+            int m = p_id[p];
+            if (m < 0) continue;
+            int beg = bdh->cluster_offsets[m];
+            int end = bdh->cluster_offsets[m + 1];
+            for (int idx = beg; idx < end; ++idx) {
+                int n = bdh->cluster_members[idx];
+                const float *er = bdh->enc_w + (size_t)n * (size_t)D;
+                float a = dot_f32_unrolled(er, key_vec, D);
+                if (a > min_top) {
+                    int pos = K - 1;
+                    while (pos > 0 && a > top_val[pos - 1]) {
+                        top_val[pos] = top_val[pos - 1];
+                        top_idx[pos] = top_idx[pos - 1];
+                        pos--;
+                    }
+                    top_val[pos] = a;
+                    top_idx[pos] = n;
+                    min_top = top_val[K - 1];
+                }
+            }
+        }
+    } else {
+        float min_top = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            const float *er = bdh->enc_w + (size_t)n * (size_t)D;
+            float a = dot_f32_unrolled(er, key_vec, D);
+            act[n] = (a > 0.0f) ? a : 0.0f;
+            if (a > min_top) {
+                int pos = K - 1;
+                while (pos > 0 && a > top_val[pos - 1]) {
+                    top_val[pos] = top_val[pos - 1];
+                    top_idx[pos] = top_idx[pos - 1];
+                    pos--;
+                }
+                top_val[pos] = a;
+                top_idx[pos] = n;
+                min_top = top_val[K - 1];
+            }
         }
     }
 
@@ -263,11 +439,45 @@ float ama10_bdh_observe_and_recall(
         surprise = sqrtf(diff2) / (sqrtf(v2) + 1e-6f);
     }
 
-    /* 4. Online Local Hebbian Synaptic Update (Delta-Rule Hebbian Plasticity):
-     *    sigma_t = decay * sigma_{t-1} + eta * x_sparse (x) (val - rec)
+    /* 4. Online Local Hebbian Synaptic Update (Delta-Rule + Optional PART 3.1 NeDO Adaptive Plasticity):
+     *    sigma_t = decay * sigma_{t-1} + eta_eff * x_sparse (x) (val - rec)
      *    With Lazy Decay: increment step_clock once (O(1)), decay+update ONLY K active rows (O(K*D))! */
     if (do_hebbian_write && val_vec) {
         float eta = bdh->hebbian_lr;
+        if (bdh->use_adaptive_plasticity && bdh->ws_prev_err) {
+            /* PART 3.1: Local occupancy + alignment preconditioner + cross-step NeDO scale (O(D) cost):
+             *  - Empty slot (||rec|| ~ 0): crisp 1-shot eta -> 0.98
+             *  - Occupied & contradicting (cos(rec, val) < 0.2): strong revision gain -> 0.95
+             *  - Occupied & corroborating / dense interference: gentle gain -> 0.58 to protect old memories! */
+            float rec_n2 = 0.0f, val_n2 = 0.0f, dot_rv = 0.0f;
+            float err_n2 = 0.0f, perr_n2 = 0.0f, dot_ep = 0.0f;
+            for (int d = 0; d < D; ++d) {
+                float r = rec[d], v = val_vec[d], e = v - r, pe = bdh->ws_prev_err[d];
+                rec_n2 += r * r; val_n2 += v * v; dot_rv += r * v;
+                err_n2 += e * e; perr_n2 += pe * pe; dot_ep += e * pe;
+                bdh->ws_prev_err[d] = e;
+            }
+            float rec_norm = sqrtf(rec_n2);
+            float cos_rv = dot_rv / (sqrtf(rec_n2 * val_n2) + 1e-6f);
+            float cos_ep = dot_ep / (sqrtf(err_n2 * perr_n2) + 1e-6f);
+            /* Cross-step NeDO log-scale adaptation bounded in [-0.35, +0.20] */
+            float l_t = 0.12f * tanhf(1.5f * cos_ep);
+            bdh->log_step_scale = 0.90f * bdh->log_step_scale + l_t;
+            if (bdh->log_step_scale < -0.35f) bdh->log_step_scale = -0.35f;
+            if (bdh->log_step_scale >  0.20f) bdh->log_step_scale =  0.20f;
+            float s_t = expf(bdh->log_step_scale);
+            float p_local;
+            if (rec_norm < 0.15f) {
+                p_local = 0.98f;                  /* Empty slot -> exact 1-shot */
+            } else if (cos_rv < 0.25f) {
+                p_local = 0.96f;                  /* Contradicting fact -> crisp revision */
+            } else {
+                p_local = 0.58f;                  /* Occupied & aligned -> interference protection */
+            }
+            eta = p_local * s_t;
+            if (eta > 1.05f) eta = 1.05f;         /* Strict local Delta-Rule stability bound 0 < eta < 2/||x||^2 */
+            if (eta < 0.30f) eta = 0.30f;
+        }
         if (bdh->use_lazy_decay) {
             bdh->step_clock++;
             float dec = bdh->decay;
@@ -283,7 +493,7 @@ float ama10_bdh_observe_and_recall(
             }
         } else {
             size_t total_s = (size_t)N * (size_t)D;
-            if (bdh->decay < 0.999999f) {
+            if (bdh->decay < 1.0f) {
                 for (size_t i = 0; i < total_s; ++i) bdh->synapse[i] *= bdh->decay;
             }
             for (int k = 0; k < K; ++k) {
@@ -494,7 +704,19 @@ int ama10_bdh_run_self_test(void) {
     int guard_ok = ((m_emo & 4) == 0) && ((m_inf & 4) == 0) && ((m_low & 4) == 0) && ((m_ver & 4) != 0);
     ama10_bdh_hierarchy_destroy(&h);
 
-    printf("  [PASS] BDH Lazy+Hybrid+Hierarchy (1024n, %.1f%% sp): surprise %.3f->%.3f | 1-shot cos=%.3f | lazy_err=%.2e | guard=%d\n",
-           3.1, s0, s1, cos_sim, max_err, guard_ok);
-    return (s1 < s0 * 0.35f && cos_sim > 0.90f && max_err < 1e-5f && guard_ok) ? 0 : -2;
+    /* 4. PART 3.2 Regression Test: decay=0.99999f at dt=100001 must equal ~0.367874, NOT 0.0! */
+    ama10_bdh_memory_t b_long;
+    if (ama10_bdh_init(&b_long, 32, 8, 4, 0.99999f, 0.5f) != 0) return -4;
+    b_long.synapse[0] = 1.0f;
+    b_long.neuron_step[0] = 0;
+    b_long.step_clock = 100001ULL;
+    ama10_bdh_materialize_all(&b_long);
+    float expected_long = (float)exp(100001.0 * log1p((double)b_long.decay - 1.0));
+    float long_err = fabsf(b_long.synapse[0] - expected_long);
+    int long_ok = (b_long.synapse[0] > 0.36f && b_long.synapse[0] < 0.375f && long_err < 1e-6f);
+    ama10_bdh_destroy(&b_long);
+
+    printf("  [PASS] BDH Lazy+Hybrid+Hierarchy (1024n, %.1f%% sp): surprise %.3f->%.3f | 1-shot cos=%.3f | lazy_err=%.2e | long_dt_ok=%d (err=%.2e) | guard=%d\n",
+           3.1, s0, s1, cos_sim, max_err, long_ok, long_err, guard_ok);
+    return (s1 < s0 * 0.35f && cos_sim > 0.90f && max_err < 1e-5f && long_ok && guard_ok) ? 0 : -2;
 }

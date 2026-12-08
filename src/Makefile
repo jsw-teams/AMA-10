@@ -10,7 +10,9 @@ CORE_SRCS = \
 	kernels/ama10_gpu_kernels.c \
 	runtime/ama10_runtime.c \
 	runtime/ama10_bdh.c \
+	runtime/ama10_laahe.c \
 	model/ama10_model.c \
+	model/ama10_laahe_gpu.c \
 	model/ama10_multimodal.c
 
 all: build/libama10.dll build/ama10_engine.exe

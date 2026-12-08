@@ -70,7 +70,29 @@ void ama10_vmm_arena_reset(ama10_vmm_arena_t *a) {
     a->used_bytes = 0;
 }
 
+void ama10_vmm_pin(ama10_vmm_arena_t *a) {
+    if (a) a->owner_count++;
+}
+
+void ama10_vmm_unpin(ama10_vmm_arena_t *a) {
+    if (a && a->owner_count > 0) a->owner_count--;
+}
+
+void ama10_vmm_event_begin(ama10_vmm_arena_t *a) {
+    if (a) a->pending_events++;
+}
+
+void ama10_vmm_event_end(ama10_vmm_arena_t *a) {
+    if (a && a->pending_events > 0) a->pending_events--;
+}
+
+int ama10_vmm_can_release(const ama10_vmm_arena_t *a) {
+    if (!a) return 1;
+    return (a->owner_count == 0) && (a->pending_events == 0);
+}
+
 int ama10_vmm_arena_shrink(ama10_vmm_arena_t *a, size_t keep_bytes) {
+    if (!ama10_vmm_can_release(a)) return -10; /* Refuse physical unmap while pinned or pending async events! */
     size_t keep = align_up(keep_bytes, a->granularity);
     if (keep < a->used_bytes) keep = align_up(a->used_bytes, a->granularity);
     while (a->num_pages > 0) {

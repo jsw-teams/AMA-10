@@ -40,6 +40,19 @@ typedef struct {
     int   *ws_top_idx;        /* [top_k] */
     float *ws_top_val;        /* [top_k] */
     float *ws_rec;            /* [val_dim] */
+    /* PART 3.1: NeDO-Inspired Adaptive Local Plasticity state (O(D) overhead, zero per-synapse NN!) */
+    int    use_adaptive_plasticity;
+    float *ws_prev_err;       /* [val_dim] previous error vector e_{t-1} */
+    float  log_step_scale;    /* cross-step log scale log(s_t) */
+    /* PART 3.3: 2-Level Coarse-to-Fine Cluster Routing Index (reduces O(N*D) full query path!) */
+    int    use_coarse_index;
+    int    n_clusters;        /* M coarse centroids */
+    int    n_probe;           /* P clusters probed per query (P < M) */
+    float *cluster_centroids; /* [n_clusters, val_dim] */
+    int   *cluster_offsets;   /* [n_clusters + 1] CSR offsets */
+    int   *cluster_members;   /* [n_neurons] neuron IDs grouped by cluster */
+    float *ws_cluster_score;  /* [n_clusters] */
+    int   *ws_probe_idx;      /* [n_clusters] */
     uint64_t total_updates;
     double mean_sparsity;
 } ama10_bdh_memory_t;
@@ -66,6 +79,11 @@ typedef struct {
 
 int ama10_bdh_init(ama10_bdh_memory_t *bdh, int n_neurons, int val_dim, int top_k, float decay, float hebbian_lr);
 void ama10_bdh_destroy(ama10_bdh_memory_t *bdh);
+int ama10_bdh_copy_from(ama10_bdh_memory_t *dst, const ama10_bdh_memory_t *src);
+/* PART 3.1: Toggle NeDO-inspired occupancy/alignment adaptive local plasticity */
+void ama10_bdh_set_adaptive_plasticity(ama10_bdh_memory_t *bdh, int enable);
+/* PART 3.3: Build 2-level spherical coarse-cluster index over enc_w for sub-linear O((M + N*P/M)*D) query */
+int ama10_bdh_build_coarse_index(ama10_bdh_memory_t *bdh, int n_clusters, int n_probe);
 
 /* Materialize all pending lazy decays so bdh->synapse matches eager state bit-for-bit */
 void ama10_bdh_materialize_all(ama10_bdh_memory_t *bdh);

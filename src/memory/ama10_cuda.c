@@ -43,7 +43,9 @@ typedef CUresult (CU_CALL *pfn_cuMemGetInfo_v2)(size_t *, size_t *);
 typedef CUresult (CU_CALL *pfn_cuMemcpyHtoD_v2)(CUdeviceptr, const void *, size_t);
 typedef CUresult (CU_CALL *pfn_cuMemcpyDtoH_v2)(void *, CUdeviceptr, size_t);
 typedef CUresult (CU_CALL *pfn_cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
+typedef CUresult (CU_CALL *pfn_cuMemcpyDtoDAsync_v2)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
 typedef CUresult (CU_CALL *pfn_cuMemsetD8_v2)(CUdeviceptr, unsigned char, size_t);
+typedef CUresult (CU_CALL *pfn_cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
 typedef CUresult (CU_CALL *pfn_cuDeviceGetDefaultMemPool)(CUmemoryPool *, CUdevice);
 typedef CUresult (CU_CALL *pfn_cuMemPoolSetAttribute)(CUmemoryPool, int, void *);
 typedef CUresult (CU_CALL *pfn_cuMemPoolTrimTo)(CUmemoryPool, size_t);
@@ -85,6 +87,15 @@ typedef cublasStatus_t (CU_CALL *pfn_cublasGemmEx)(
     void *, int, int,
     int, int
 );
+typedef cublasStatus_t (CU_CALL *pfn_cublasGemmStridedBatchedEx)(
+    cublasHandle_t, int, int, int, int, int,
+    const void *,
+    const void *, int, int, long long,
+    const void *, int, int, long long,
+    const void *,
+    void *, int, int, long long,
+    int, int, int
+);
 
 /* NVRTC function pointers (cdecl even on Windows) */
 typedef nvrtcResult (*pfn_nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *);
@@ -114,7 +125,9 @@ static struct {
     pfn_cuMemcpyHtoD_v2 cuMemcpyHtoD_v2;
     pfn_cuMemcpyDtoH_v2 cuMemcpyDtoH_v2;
     pfn_cuMemcpyDtoD_v2 cuMemcpyDtoD_v2;
+    pfn_cuMemcpyDtoDAsync_v2 cuMemcpyDtoDAsync_v2;
     pfn_cuMemsetD8_v2 cuMemsetD8_v2;
+    pfn_cuMemsetD8Async cuMemsetD8Async;
     pfn_cuDeviceGetDefaultMemPool cuDeviceGetDefaultMemPool;
     pfn_cuMemPoolSetAttribute cuMemPoolSetAttribute;
     pfn_cuMemPoolTrimTo cuMemPoolTrimTo;
@@ -138,6 +151,7 @@ static struct {
     pfn_cublasSetMathMode cublasSetMathMode;
     pfn_cublasSgemm_v2 cublasSgemm_v2;
     pfn_cublasGemmEx cublasGemmEx;
+    pfn_cublasGemmStridedBatchedEx cublasGemmStridedBatchedEx;
     pfn_nvrtcCreateProgram nvrtcCreateProgram;
     pfn_nvrtcCompileProgram nvrtcCompileProgram;
     pfn_nvrtcGetPTXSize nvrtcGetPTXSize;
@@ -203,8 +217,8 @@ int ama10_cuda_init(ama10_cuda_ctx_t *ctx, int device_id) {
         SYM(cuInit); SYM(cuDeviceGet); SYM(cuDeviceGetName); SYM(cuDeviceTotalMem_v2);
         SYM(cuDeviceGetAttribute); SYM(cuCtxCreate_v2); SYM(cuCtxDestroy_v2); SYM(cuCtxSynchronize);
         SYM(cuStreamCreate); SYM(cuStreamDestroy_v2); SYM(cuStreamSynchronize);
-        SYM(cuMemGetInfo_v2); SYM(cuMemcpyHtoD_v2); SYM(cuMemcpyDtoH_v2); SYM(cuMemcpyDtoD_v2);
-        SYM(cuMemsetD8_v2); SYM(cuDeviceGetDefaultMemPool); SYM(cuMemPoolSetAttribute);
+        SYM(cuMemGetInfo_v2); SYM(cuMemcpyHtoD_v2); SYM(cuMemcpyDtoH_v2); SYM(cuMemcpyDtoD_v2); SYM(cuMemcpyDtoDAsync_v2);
+        SYM(cuMemsetD8_v2); SYM(cuMemsetD8Async); SYM(cuDeviceGetDefaultMemPool); SYM(cuMemPoolSetAttribute);
         SYM(cuMemPoolTrimTo); SYM(cuMemAllocAsync); SYM(cuMemFreeAsync);
         SYM(cuMemGetAllocationGranularity); SYM(cuMemAddressReserve); SYM(cuMemAddressFree);
         SYM(cuMemCreate); SYM(cuMemRelease); SYM(cuMemMap); SYM(cuMemUnmap); SYM(cuMemSetAccess);
@@ -240,6 +254,7 @@ int ama10_cuda_init(ama10_cuda_ctx_t *ctx, int device_id) {
             g_cu.cublasSetMathMode = (pfn_cublasSetMathMode)load_sym(g_cu.h_cublas, "cublasSetMathMode");
             g_cu.cublasSgemm_v2 = (pfn_cublasSgemm_v2)load_sym(g_cu.h_cublas, "cublasSgemm_v2");
             g_cu.cublasGemmEx = (pfn_cublasGemmEx)load_sym(g_cu.h_cublas, "cublasGemmEx");
+            g_cu.cublasGemmStridedBatchedEx = (pfn_cublasGemmStridedBatchedEx)load_sym(g_cu.h_cublas, "cublasGemmStridedBatchedEx");
         }
     }
     if (g_cu.cublasCreate_v2 && g_cu.cublasCreate_v2(&ctx->cublas) == 0) {
@@ -264,6 +279,12 @@ int ama10_cuda_init(ama10_cuda_ctx_t *ctx, int device_id) {
     ctx->has_nvrtc = (g_cu.nvrtcCreateProgram && g_cu.nvrtcCompileProgram && g_cu.nvrtcGetPTX) ? 1 : 0;
     ctx->initialized = 1;
     return 0;
+}
+
+void ama10_cuda_set_fp32_strict(ama10_cuda_ctx_t *ctx, int strict_fp32) {
+    if (!ctx || !ctx->has_cublas || !g_cu.cublasSetMathMode) return;
+    /* CUBLAS_DEFAULT_MATH = 0 (exact 24-bit IEEE FP32); AMA10_CUBLAS_TF32_TENSOR_OP_MATH = 3 */
+    g_cu.cublasSetMathMode(ctx->cublas, strict_fp32 ? 0 : AMA10_CUBLAS_TF32_TENSOR_OP_MATH);
 }
 
 void ama10_cuda_shutdown(ama10_cuda_ctx_t *ctx) {
@@ -299,6 +320,18 @@ int ama10_cuda_memcpy_d2d(CUdeviceptr dst, CUdeviceptr src, size_t nbytes) {
 }
 int ama10_cuda_memset_d8(CUdeviceptr dst, uint8_t val, size_t nbytes) {
     return (g_cu.cuMemsetD8_v2(dst, val, nbytes) == AMA10_CU_SUCCESS) ? 0 : -1;
+}
+int ama10_cuda_memcpy_d2d_async(ama10_cuda_ctx_t *ctx, CUdeviceptr dst, CUdeviceptr src, size_t nbytes) {
+    if (ctx && ctx->stream && g_cu.cuMemcpyDtoDAsync_v2) {
+        return (g_cu.cuMemcpyDtoDAsync_v2(dst, src, nbytes, ctx->stream) == AMA10_CU_SUCCESS) ? 0 : -1;
+    }
+    return ama10_cuda_memcpy_d2d(dst, src, nbytes);
+}
+int ama10_cuda_memset_d8_async(ama10_cuda_ctx_t *ctx, CUdeviceptr dst, uint8_t val, size_t nbytes) {
+    if (ctx && ctx->stream && g_cu.cuMemsetD8Async) {
+        return (g_cu.cuMemsetD8Async(dst, val, nbytes, ctx->stream) == AMA10_CU_SUCCESS) ? 0 : -1;
+    }
+    return ama10_cuda_memset_d8(dst, val, nbytes);
 }
 
 int ama10_cuda_pool_set_threshold(ama10_cuda_ctx_t *ctx, uint64_t threshold_bytes) {
@@ -480,6 +513,34 @@ int ama10_cublas_hgemm_rm(
         (const void *)(uintptr_t)A_f16, 14, lda,
         &beta,
         (void *)(uintptr_t)C_f32, 0, ldc,
+        68, 99
+    );
+    return (st == 0) ? 0 : (int)st;
+}
+
+int ama10_cublas_hgemm_strided_batched_rm(
+    ama10_cuda_ctx_t *ctx,
+    int trans_a, int trans_b,
+    int M, int N, int K,
+    float alpha,
+    CUdeviceptr A_bf16, int lda, long long stride_a,
+    CUdeviceptr B_bf16, int ldb, long long stride_b,
+    float beta,
+    CUdeviceptr C_f32, int ldc, long long stride_c,
+    int batch_count
+) {
+    if (!ctx || !ctx->has_cublas || !g_cu.cublasGemmStridedBatchedEx) return -1;
+    int op_b = trans_b ? AMA10_CUBLAS_OP_T : AMA10_CUBLAS_OP_N;
+    int op_a = trans_a ? AMA10_CUBLAS_OP_T : AMA10_CUBLAS_OP_N;
+    cublasStatus_t st = g_cu.cublasGemmStridedBatchedEx(
+        ctx->cublas, op_b, op_a,
+        N, M, K,
+        &alpha,
+        (const void *)(uintptr_t)B_bf16, 14, ldb, stride_b,
+        (const void *)(uintptr_t)A_bf16, 14, lda, stride_a,
+        &beta,
+        (void *)(uintptr_t)C_f32, 0, ldc, stride_c,
+        batch_count,
         68, 99
     );
     return (st == 0) ? 0 : (int)st;

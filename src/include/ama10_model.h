@@ -16,6 +16,8 @@
 extern "C" {
 #endif
 
+#define AMA10_MAX_THINK_LOOPS 8
+
 typedef struct {
     int vocab_size;          /* 8192 (v1) or 32768 (v2) */
     int hidden_size;         /* 1024 (v1) or 768 (v2) */
@@ -57,14 +59,19 @@ typedef struct {
     /* Layer saved activations inside vmm_acts (for exact backward) */
     CUdeviceptr x_in, x_norm1, rstd1;
     CUdeviceptr q, k, v, attn_out, lse, attn_proj;
+    /* PART 7.2: Loop-Aware Phase-Indexed KV Cache K_{l,k,t}, V_{l,k,t} for middle layers [4..11] (0 MB when Loop=1!) */
+    CUdeviceptr loop_k[AMA10_MAX_THINK_LOOPS - 1];
+    CUdeviceptr loop_v[AMA10_MAX_THINK_LOOPS - 1];
     CUdeviceptr h_mid, x_norm2, rstd2;
     CUdeviceptr router_probs; /* [BT, E] */
     CUdeviceptr moe_gates;    /* [E, BT] sparse Top-K renormalized gates (0 for unselected experts) */
     CUdeviceptr moe_top_idx;  /* int32 [BT, K] selected expert indices */
     CUdeviceptr moe_e_idx;    /* int32 [E, BT] sorted active token indices per expert */
     CUdeviceptr moe_e_cnt;    /* int32 [E] active token count per expert */
-    int h_moe_cnt[8];         /* Cached host-side active token counts for zero-sync backward */
+    int h_moe_cnt[16];        /* Cached host-side active token counts (supports E<=16 for 1.00B Top-2/12 MoE!) */
     CUdeviceptr ffn_g, ffn_u, ffn_act, ffn_out;
+    /* Element offsets inside flat vmm_weights_bf16 / vmm_grads_bf16 (used by 1.00B BF16-SR mode) */
+    size_t off_ln1, off_ln2, off_wq, off_wk, off_wv, off_wo, off_w_router, off_w_gate, off_w_up, off_w_down;
 } ama10_layer_t;
 
 typedef struct {
@@ -75,10 +82,19 @@ typedef struct {
     /* Pure C11 CUDA VMM Arenas (Zero PyTorch Caching Bloat!) */
     ama10_vmm_arena_t vmm_packed_2bit;   /* 236 MB physical 2-bit ternary bank */
     ama10_vmm_arena_t vmm_weights;       /* Trainable FP32 master weights */
-    ama10_vmm_arena_t vmm_weights_bf16;  /* Persistent BF16 Tensor Core weight mirror (eliminates 96% f32->bf16 overhead!) */
-    ama10_vmm_arena_t vmm_grads;         /* FP32 grads (physically shrunk to 0 MB during eval!) */
-    ama10_vmm_arena_t vmm_opt_8bit;      /* GPU Blockwise 8-bit AdamW states */
+    ama10_vmm_arena_t vmm_weights_bf16;  /* Persistent BF16 Tensor Core weight mirror (or master BF16-SR weights in 1B mode!) */
+    ama10_vmm_arena_t vmm_grads;         /* FP32 grads (or 96 MB single-chunk FP32 staging in 1B mode!) */
+    ama10_vmm_arena_t vmm_grads_bf16;    /* 1B mode: GPU-resident BF16 gradient accumulator (physically unmapped during eval!) */
+    ama10_vmm_arena_t vmm_opt_8bit;      /* GPU Blockwise 8-bit AdamW states (or 34 MB chunk staging in 1B mode!) */
     ama10_vmm_arena_t vmm_acts;          /* Static pre-planned activation arena */
+
+    /* Phase-4.5: 1.00B BF16-SR Resident + Chunked NVMe 8-bit AdamW state */
+    int use_bf16_1b_mode;                /* 1 when num_experts >= 6 (fits 1.00B Multimodal Top-2/12 MoE in ~5.5 GB VRAM!) */
+    int accum_first_micro;               /* 1 on first micro-step after zero_grads (overwrites vmm_grads_bf16 cleanly) */
+    size_t off_embed, off_final_ln;
+    CUdeviceptr grad_scratch_f32;        /* 96 MB single-chunk FP32 gradient staging inside vmm_grads */
+    size_t opt_chunk_elems;              /* 16,777,216 elems per chunk for disk-streamed 8-bit AdamW */
+    char opt_offload_path[512];          /* D-drive 8-bit AdamW state file for 1B mode */
 
     /* Host-RAM INT8 PLE table (0 MB GPU VRAM, gathered via C11 ama10_ple_int8_gather) */
     int8_t *ple_table_int8;
@@ -106,17 +122,66 @@ typedef struct {
     CUdeviceptr moe_x, d_moe_x, moe_g, moe_u, moe_act, moe_out, d_moe_out;
     CUdeviceptr router_logits, d_router_logits, d_moe_gates, moe_load_f;
     CUdeviceptr loop_buf, loop_x4_save;
+    CUdeviceptr loop_h_save[AMA10_MAX_THINK_LOOPS]; /* Checkpointed loop-boundary states h_0..h_{K-1} (PART 1) */
+    /* PART 2.2/2.3: NeDO Causal Cross-Step Latent RSI Extended-State Checkpoints & Gradients */
+    CUdeviceptr nedo_r_save[AMA10_MAX_THINK_LOOPS];  /* r_0..r_{K-1} [BT, D] */
+    CUdeviceptr nedo_ls_save[AMA10_MAX_THINK_LOOPS]; /* log_s_0..log_s_{K-1} [BT] */
+    CUdeviceptr nedo_dr_a, nedo_dr_b;                /* ping-pong dL/dr_k [BT, D] */
+    CUdeviceptr nedo_dls_a, nedo_dls_b;              /* ping-pong dL/d(log_s_k) [BT] */
+    CUdeviceptr d_nedo_phi, d_nedo_dphi;             /* 4 trainable NeDO controller scalars on GPU */
+    /* PART 3.4: Direct In-Forward BDH Gated Hidden-State Fusion buffer [D] */
+    CUdeviceptr d_bdh_proj;
     CUdeviceptr fp16_a, fp16_b; /* Shared BF16 Tensor Core staging buffers in vmm_acts */
-    CUdeviceptr d_loss_sum, d_valid_cnt, d_grad_sq;
+    /* Phase-4 Section 15: Shared sm_89 BF16 Tensor Core Batched Attention scratch (~159 MB shared across all 16L!) */
+    CUdeviceptr attn_tc_s, attn_tc_dp, attn_tc_p, attn_tc_ds;
+    CUdeviceptr attn_tc_q, attn_tc_k, attn_tc_v, attn_tc_do;
+    CUdeviceptr attn_tc_o, attn_tc_dk, attn_tc_dv;
+    CUdeviceptr d_loss_sum, d_valid_cnt, d_grad_sq, d_rel_delta;
 
     ama10_layer_t *layers;
     int training_buffers_active;
     float unlikelihood_alpha; /* Bigram Unlikelihood weight (Welleck et al., ICLR 2020); 0.0f during pretrain/eval */
+    float moe_aux_alpha;      /* Switch Transformer load-balancing loss weight (default 0.02f; 0.0f for pure CE FD tests) */
+    float loop_alphas[AMA10_MAX_THINK_LOOPS]; /* Per-iteration residual step scales (alpha_0=1.0, alpha_{k>=1}=0.30 default) */
+    int   use_nedo_ctrl;      /* PART 2.2/2.3: 1 = Causal NeDO Cross-Step Latent RSI with Exact Extended-State BPTT! */
+    float nedo_phi[4];        /* {w_cur, w_prev, w_cos, b_scale}; init {0,0,0,log(3)} => EXACT 0.30 equivalence! */
+    float nedo_dphi[4];       /* Last accumulated gradient dL/d(nedo_phi[4]) */
+    float nedo_m[4], nedo_v[4]; /* AdamW moments for nedo_phi[4] */
+    /* Phase-3 Section 5: Pure C11 GPU Muon-Hybrid NS-5 (+0 MB VRAM reusing 8-bit opt_q_m/opt_s_m!) */
+    int   use_muon_opt;       /* 0 = 8-bit AdamW all params (default); 1 = Muon NS-5 on 2D matrices + AdamW on emb/norm/router */
+    int   use_muon_nedo_scale;/* 1 = NeDO-inspired per-layer multiplicative log_eta_{l,t} on top of Muon NS-5 */
+    float muon_lr_mult;       /* Muon-to-AdamW LR ratio (default 8.0f -> e.g. AdamW 1.5e-4, Muon 1.2e-3) */
+    float muon_mom;           /* Nesterov momentum (default 0.95f) */
+    float muon_log_eta[64];   /* Per-layer log step-scale log(eta_{l,t}) in [-0.45, +0.45] */
+    CUdeviceptr d_muon_stats; /* 4-float GPU reduction buffer for Muon NS Frobenius norm + cos(g, m) */
+    float bdh_fuse_gate;      /* PART 3.4: Gated BDH memory injection strength (0.0f = disabled) */
+    /* Phase-3 Section 8: Strictly Causal Value Stopping Head V_psi (inference-only, gated off during causal training!) */
+    int   use_value_stop;     /* 1 = enable causal V_psi early loop stopping in decode */
+    float value_stop_thresh;  /* Stop continuing loops when V_psi(phi_k) <= thresh */
+    float value_stop_w[4];    /* Linear causal value weights {w_log_nr, w_rel_dh, w_lp_frac, bias} */
+    uint64_t total_decode_tokens;
+    uint64_t total_decode_loops;
     float last_loop_delta_l2; /* Measured normalized rel_dH = ||h_new - h_prev||_2 / ||h_prev||_2 for Loop>1 */
-    float loop_stop_thresh;   /* Adaptive Stopping threshold on rel_dH (0.0f = disabled; e.g. 0.45f = Stop_k) */
-    int last_loop_steps;      /* Actual loop count executed on last forward pass (1..think_loops) */
+    float loop_stop_thresh;   /* Adaptive Stopping threshold on rel_dH (0.0f = disabled; strictly gated off during causal training!) */
+    int last_loop_steps;      /* Actual loop count executed on last forward pass (1..AMA10_MAX_THINK_LOOPS) */
+    int in_train_accum;       /* 1 during ama10_model_accum_step -> enforces strict autoregressive causality (PART 4) */
     int disable_kv_cache;     /* 0 = O(T) incremental KV-cache enabled (default); 1 = O(T^2) full-prefix reference */
 } ama10_model_t;
+
+/* Complete 8-bit AdamW + Muon-Hybrid + NeDO Controller snapshot for full RSI rollback transactions Omega_t */
+typedef struct {
+    int8_t  *q_m;
+    float   *s_m;
+    uint8_t *q_v;
+    float   *s_v;
+    size_t   n_elems;
+    size_t   n_blocks;
+    int      opt_step;
+    float    nedo_phi[4];
+    float    nedo_m[4];
+    float    nedo_v[4];
+    float    muon_log_eta[64];
+} ama10_opt_snapshot_t;
 
 typedef struct {
     uint64_t p_core;             /* True core transformer weights (embed + norms + attn + router + experts) */
@@ -130,8 +195,9 @@ typedef struct {
     int active_experts;          /* top_k_experts */
     int total_experts;           /* num_experts */
     int effective_layers;        /* num_layers + 8 * (think_loops - 1) */
-    int layer_evals_per_fwd;     /* num_layers + 12 * (think_loops - 1) */
+    int layer_evals_per_fwd;     /* Actual executed layer evaluations per forward pass */
     float loop_compute_mult;     /* layer_evals_per_fwd / num_layers */
+    uint64_t active_flops_per_tok; /* Estimated actual forward FLOPs/token accounting for K_e and L_effective */
 } ama10_param_stats_t;
 
 void ama10_model_compute_param_stats(
@@ -165,6 +231,7 @@ float ama10_model_accum_step(
     int T
 );
 void ama10_model_opt_step(ama10_model_t *m, float lr, float grad_scale);
+void ama10_model_profile_step(ama10_model_t *m, int B, int T);
 
 /* Run 1 forward + backward + GPU Blockwise 8-Bit AdamW step; returns mean token CE loss */
 float ama10_model_train_step(
@@ -181,6 +248,18 @@ float ama10_model_eval_ppl(ama10_model_t *m, const ama10_token_dataset_t *ds, in
 
 /* Extract L2-normalized mean-pooled final-layer contextual hidden state (h_final_norm[D]) for BDH semantic keys */
 int ama10_model_extract_hidden(ama10_model_t *m, const uint16_t *ids, int T, float *out_pooled_d);
+
+/* PART 2.2/2.3: Enable/sync NeDO Causal Cross-Step Latent RSI controller (init = exact 0.30 equivalence!) */
+void ama10_model_set_nedo_ctrl(ama10_model_t *m, int enable, const float *optional_phi4);
+
+/* PART 3.4: Inject recalled BDH memory vector directly into forward hidden states (gate_scale=0 disables) */
+int ama10_model_set_bdh_context(ama10_model_t *m, const float *bdh_vec_d, float gate_scale);
+
+/* Phase-3 Section 5: Enable Pure C11 GPU Muon-Hybrid NS-5 (+ optional NeDO per-layer log_eta) */
+void ama10_model_set_muon_opt(ama10_model_t *m, int enable_muon, int enable_nedo_layer_scale, float muon_lr_mult);
+
+/* Phase-3 Section 8: Enable Strictly Causal Value Stopping V_psi for adaptive decode loop depth */
+void ama10_model_set_value_stop(ama10_model_t *m, int enable, float thresh, const float *optional_w4);
 
 /* Autoregressive generation (greedy, temperature, or nucleus top-p; ZERO repetition_penalty) in pure C11 */
 int ama10_model_generate(
@@ -218,10 +297,15 @@ int ama10_run_1m_context_vmm_check(
     double *out_hw_used_mb
 );
 
-/* Snapshot/Restore/EMA-Lerp trainable weights on GPU/Host for Positive-Gain RSI Trust-Region Search */
+/* Snapshot/Restore/Chunked-Lerp trainable weights & 8-bit AdamW state for Full RSI Transactions Omega_t (PART 5.2 / 7.5) */
 int ama10_model_snapshot_weights(ama10_model_t *m, float *host_buf);
 int ama10_model_restore_weights(ama10_model_t *m, const float *host_buf);
 int ama10_model_lerp_weights(ama10_model_t *m, const float *anchor_host, const float *cand_host, float alpha);
+int ama10_model_snapshot_opt_state(ama10_model_t *m, ama10_opt_snapshot_t *snap);
+int ama10_model_restore_opt_state(ama10_model_t *m, const ama10_opt_snapshot_t *snap);
+void ama10_model_opt_snapshot_destroy(ama10_opt_snapshot_t *snap);
+int ama10_model_save_opt_state_file(ama10_model_t *m, const char *path);
+int ama10_model_load_opt_state_file(ama10_model_t *m, const char *path);
 
 #ifdef __cplusplus
 }
