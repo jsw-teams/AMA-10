@@ -1,0 +1,4 @@
+runs/p4_warehouse/shards_bytes/** filter=lfs diff=lfs merge=lfs -text
+runs/p4_warehouse/shards_v3/** filter=lfs diff=lfs merge=lfs -text
+runs/p4_warehouse/shards_sft/** filter=lfs diff=lfs merge=lfs -text
+runs/multimodal_prod/** filter=lfs diff=lfs merge=lfs -text
