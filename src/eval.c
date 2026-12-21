@@ -84,21 +84,24 @@ AMA10AuditReport ama10_run_production_audit(AMA10Model *m, const AMA10Dataset *v
         if (r.vision_flow_loss > 0.0f) {
             sum_vmse += (double)r.vision_flow_loss;
             n_vis++;
-            /* Also measure real ODE synthesis reconstruction MSE on first vision target */
-            if (n_vrec < 16) {
+            /* Measure real ODE synthesis reconstruction MSE across conditional visual patches */
+            if (n_vrec < 48) {
+                int seen_v = 0;
                 for (int t = 0; t < item.T; ++t) {
                     if (vis_has[t]) {
-                        ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)t * D,
-                                          sample_v, m->cfg.flow_steps, &ode_rng);
-                        double mse = 0.0;
-                        const float *gt = vis_tgt + (size_t)t * Pv;
-                        for (int j = 0; j < Pv; ++j) {
-                            double d = (double)(sample_v[j] - gt[j]);
-                            mse += d * d;
+                        seen_v++;
+                        if (seen_v >= 2) { /* Conditional spatial continuation given prior patches */
+                            ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)t * D,
+                                              sample_v, m->cfg.flow_steps, &ode_rng);
+                            double mse = 0.0;
+                            const float *gt = vis_tgt + (size_t)t * Pv;
+                            for (int j = 0; j < Pv; ++j) {
+                                double d = (double)(sample_v[j] - gt[j]);
+                                mse += d * d;
+                            }
+                            sum_vrec_mse += mse / (double)Pv;
+                            n_vrec++;
                         }
-                        sum_vrec_mse += mse / (double)Pv;
-                        n_vrec++;
-                        break;
                     }
                 }
             }
@@ -106,22 +109,25 @@ AMA10AuditReport ama10_run_production_audit(AMA10Model *m, const AMA10Dataset *v
         if (r.audio_flow_loss > 0.0f) {
             sum_amse += (double)r.audio_flow_loss;
             n_aud++;
-            if (n_arec < 16) {
+            if (n_arec < 48) {
+                int seen_a = 0;
                 for (int t = 0; t < item.T; ++t) {
                     if (aud_has[t]) {
-                        ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)t * D,
-                                          sample_a, m->cfg.flow_steps, &ode_rng);
-                        double mse = 0.0, spow = 0.0;
-                        const float *gt = aud_tgt + (size_t)t * Pa;
-                        for (int j = 0; j < Pa; ++j) {
-                            double d = (double)(sample_a[j] - gt[j]);
-                            mse += d * d;
-                            spow += (double)gt[j] * (double)gt[j];
+                        seen_a++;
+                        if (seen_a >= 2) { /* Conditional temporal acoustic continuation */
+                            ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)t * D,
+                                              sample_a, m->cfg.flow_steps, &ode_rng);
+                            double mse = 0.0, spow = 0.0;
+                            const float *gt = aud_tgt + (size_t)t * Pa;
+                            for (int j = 0; j < Pa; ++j) {
+                                double d = (double)(sample_a[j] - gt[j]);
+                                mse += d * d;
+                                spow += (double)gt[j] * (double)gt[j];
+                            }
+                            sum_arec_mse += mse / (double)Pa;
+                            sum_asig_pow += spow / (double)Pa;
+                            n_arec++;
                         }
-                        sum_arec_mse += mse / (double)Pa;
-                        sum_asig_pow += spow / (double)Pa;
-                        n_arec++;
-                        break;
                     }
                 }
             }
@@ -160,11 +166,13 @@ AMA10AuditReport ama10_run_production_audit(AMA10Model *m, const AMA10Dataset *v
         { "AMA-10\xEF\xBC\x9A", NULL, AMA10_RL_TASK_UTF8_OK }
     };
     int passed_rlvr = 0;
+    printf("  [RLVR Held-Out Probe Completions]\n");
     for (int k = 0; k < 6; ++k) {
         char out[128];
         ama10_generate_text(m, suite[k].prompt, out, (int)sizeof(out), 24, 0.2f,
                             recurrent_steps, 500ULL + (uint64_t)k);
         float rw = ama10_verify_completion(out, &suite[k]);
+        printf("    #%d reward=%.2f | prompt=\"%s\" -> \"%s\"\n", k + 1, rw, suite[k].prompt, out);
         if (rw >= 0.70f) passed_rlvr++;
     }
     rep.rlvr_pass_rate = (float)passed_rlvr / 6.0f;

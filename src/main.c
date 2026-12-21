@@ -11,7 +11,10 @@
 #include <string.h>
 #include <time.h>
 
-/* Built-in multilingual UTF-8 validation corpus (fallback when --data is not provided) */
+#ifdef AMA10_USE_OPENMP
+#include <omp.h>
+#endif
+
 static const char *MULTILINGUAL_SAMPLES[] = {
     "AMA-10: Native edge omni model in pure C11.",
     "AMA-10\xEF\xBC\x9A\xE9\x9D\xA2\xE5\x90\x91\xE8\xBE\xB9\xE7\xBC\x98\xE8\xAE\xBE\xE5\xA4\x87\xE7\x9A\x84\xE5\x85\xA8\xE6\xA8\xA1\xE6\x80\x81\xE5\xA4\x9A\xE8\xAF\xAD\xE8\xA8\x80\xE6\xA8\xA1\xE5\x9E\x8B\xE3\x80\x82",
@@ -98,20 +101,48 @@ static void build_fallback_sample(int sample_id, const AMA10Config *cfg,
     item->aud_in = aud_in; item->aud_target = aud_tgt; item->aud_has_target = aud_has;
 }
 
+typedef struct {
+    int   *mod, *toks, *tgts, *vis_has, *aud_has;
+    float *vis_in, *vis_tgt, *aud_in, *aud_tgt;
+} BatchScratch;
+
+static void scratch_alloc(BatchScratch *s, const AMA10Config *cfg) {
+    int max_T = cfg->max_seq_len;
+    s->mod     = (int *)calloc((size_t)max_T, sizeof(int));
+    s->toks    = (int *)calloc((size_t)max_T, sizeof(int));
+    s->tgts    = (int *)calloc((size_t)max_T, sizeof(int));
+    s->vis_has = (int *)calloc((size_t)max_T, sizeof(int));
+    s->aud_has = (int *)calloc((size_t)max_T, sizeof(int));
+    s->vis_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
+    s->vis_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
+    s->aud_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
+    s->aud_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
+}
+
+static void scratch_free(BatchScratch *s) {
+    free(s->mod); free(s->toks); free(s->tgts);
+    free(s->vis_has); free(s->aud_has);
+    free(s->vis_in); free(s->vis_tgt);
+    free(s->aud_in); free(s->aud_tgt);
+}
+
 static AMA10Preset parse_preset(const char *s) {
     if (strcmp(s, "nano") == 0)   return AMA10_PRESET_NANO;
+    if (strcmp(s, "small") == 0)  return AMA10_PRESET_SMALL;
     if (strcmp(s, "val50m") == 0) return AMA10_PRESET_VAL50M;
     if (strcmp(s, "edge1b") == 0) return AMA10_PRESET_EDGE1B;
     return AMA10_PRESET_MICRO;
 }
 
 static void print_usage(void) {
-    printf("AMA-10 v0.1.0 Pure-C11 Any-to-Any Multilingual Edge Framework\n");
+    printf("AMA-10 v0.2.0 Pure-C11 Parallel AVX2+FMA Any-to-Any Edge Framework\n");
     printf("Usage:\n");
     printf("  ama10 info     [--preset micro|nano|val50m|edge1b] [--qat] [--quest]\n");
-    printf("  ama10 train    [--preset micro|nano] [--data train.ama10d] [--steps N]\n");
-    printf("                 [--depth R] [--qat] [--quest] [--out ckpt.ama10] [--export-q edge.ama10q]\n");
-    printf("  ama10 rlvr     --ckpt in.ama10 [--steps N] [--depth R] [--out out.ama10]\n");
+    printf("  ama10 train    [--preset micro|nano] [--data train.ama10d] [--resume ckpt.ama10]\n");
+    printf("                 [--steps N] [--batch-size B] [--depth R] [--qat] [--quest]\n");
+    printf("                 [--progressive-qat] [--lr-muon F] [--lr-adamw F]\n");
+    printf("                 [--out ckpt.ama10] [--export-q edge.ama10q]\n");
+    printf("  ama10 rlvr     --ckpt in.ama10 [--steps N] [--group-size G] [--depth R] [--out out.ama10]\n");
     printf("  ama10 audit    --ckpt in.ama10 [--val val.ama10d] [--depth R] [--report audit.md]\n");
     printf("  ama10 generate --ckpt in.ama10 [--prompt TEXT] [--depth R] [--ppm out.ppm] [--wav out.wav]\n");
 }
@@ -125,10 +156,16 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     AMA10Preset preset = AMA10_PRESET_MICRO;
     int steps = 100;
+    int batch_size = 8;
+    int group_size = 8;
     int depth = 0;
     int use_qat = 0;
     int use_quest = 0;
+    int progressive_qat = 0;
+    float lr_muon = 1.5e-2f;
+    float lr_adamw = 3.0e-3f;
     const char *ckpt_path = "ama10_ckpt.ama10";
+    const char *resume_path = NULL;
     const char *out_path = NULL;
     const char *export_q_path = NULL;
     const char *data_path = NULL;
@@ -141,10 +178,16 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = parse_preset(argv[++i]);
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--batch-size") == 0 && i + 1 < argc) batch_size = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--group-size") == 0 && i + 1 < argc) group_size = atoi(argv[++i]);
         else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = atoi(argv[++i]);
         else if (strcmp(argv[i], "--qat") == 0) use_qat = 1;
         else if (strcmp(argv[i], "--quest") == 0) use_quest = 1;
+        else if (strcmp(argv[i], "--progressive-qat") == 0) progressive_qat = 1;
+        else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
+        else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) resume_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--export-q") == 0 && i + 1 < argc) export_q_path = argv[++i];
         else if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) data_path = argv[++i];
@@ -154,6 +197,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_path = argv[++i];
         else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) wav_path = argv[++i];
     }
+
+    if (batch_size < 1) batch_size = 1;
 
     if (strcmp(cmd, "info") == 0) {
         AMA10Config cfg = ama10_config_preset(preset);
@@ -168,11 +213,6 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "train") == 0) {
-        AMA10Config cfg = ama10_config_preset(preset);
-        if (depth > 0) cfg.recurrent_steps = depth;
-        cfg.use_qat_ternary = use_qat;
-        cfg.use_hadamard_quest = use_quest;
-
         AMA10Dataset ds;
         memset(&ds, 0, sizeof(ds));
         int has_ds = 0;
@@ -188,70 +228,152 @@ int main(int argc, char **argv) {
         }
 
         AMA10Model m;
-        ama10_model_init(&m, &cfg);
+        if (resume_path) {
+            if (ama10_load_checkpoint(&m, resume_path) != 0) {
+                fprintf(stderr, "[Error] Failed to resume checkpoint: %s\n", resume_path);
+                if (has_ds) ama10_dataset_free(&ds);
+                return 1;
+            }
+            if (depth > 0) m.cfg.recurrent_steps = depth;
+            ama10_model_set_qat_mode(&m, progressive_qat ? 0 : use_qat, progressive_qat ? 0 : use_quest);
+            printf("[Resume] Loaded checkpoint <- %s\n", resume_path);
+        } else {
+            AMA10Config cfg = ama10_config_preset(preset);
+            if (depth > 0) cfg.recurrent_steps = depth;
+            cfg.use_qat_ternary = progressive_qat ? 0 : use_qat;
+            cfg.use_hadamard_quest = progressive_qat ? 0 : use_quest;
+            ama10_model_init(&m, &cfg);
+        }
         ama10_model_print_summary(&m);
 
         AMA10OptimConfig ocfg = ama10_optim_default_config();
+        ocfg.lr_muon = lr_muon;
+        ocfg.lr_adamw = lr_adamw;
         AMA10Optimizer opt;
         ama10_optim_init(&opt, &m.params, &ocfg);
 
-        int max_T = cfg.max_seq_len;
-        int   *mod     = (int *)calloc((size_t)max_T, sizeof(int));
-        int   *toks    = (int *)calloc((size_t)max_T, sizeof(int));
-        int   *tgts    = (int *)calloc((size_t)max_T, sizeof(int));
-        float *vis_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg.vision_patch_dim);
-        float *vis_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg.vision_patch_dim);
-        int   *vis_has = (int *)calloc((size_t)max_T, sizeof(int));
-        float *aud_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg.audio_frame_dim);
-        float *aud_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg.audio_frame_dim);
-        int   *aud_has = (int *)calloc((size_t)max_T, sizeof(int));
+        int n_threads = 1;
+#ifdef AMA10_USE_OPENMP
+        n_threads = omp_get_max_threads();
+        if (n_threads > batch_size) n_threads = batch_size;
+        if (n_threads < 1) n_threads = 1;
+#endif
 
-        printf("[Train] From-random-weights Any-to-Any training (%d steps, Muon+AdamW)...\n", steps);
-        clock_t t0 = clock();
+        /* Allocate parallel worker clones (shared read-only weights, private grads & caches) */
+        AMA10Model *workers = (AMA10Model *)calloc((size_t)n_threads, sizeof(AMA10Model));
+        BatchScratch *scratches = (BatchScratch *)calloc((size_t)n_threads, sizeof(BatchScratch));
+        for (int w = 0; w < n_threads; ++w) {
+            ama10_worker_init(&workers[w], &m);
+            scratch_alloc(&scratches[w], &m.cfg);
+        }
+
+        printf("[Train] Parallel Pure-C11 training: %d steps x batch=%d (%d OpenMP workers, Muon+AdamW)...\n",
+               steps, batch_size, n_threads);
+        double wall_t0 = 0.0;
+#ifdef AMA10_USE_OPENMP
+        wall_t0 = omp_get_wtime();
+#else
+        wall_t0 = (double)clock() / (double)CLOCKS_PER_SEC;
+#endif
 
         int warmup = steps / 10;
         if (warmup < 5) warmup = 5;
         int log_every = steps >= 200 ? 20 : 10;
+        int qat_switch_step = progressive_qat ? (int)(steps * 0.65f) : -1;
+        int qat_engaged = 0;
 
+        uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
         AMA10Rng shuf_rng;
-        ama10_rng_seed(&shuf_rng, cfg.seed ^ 0x55AAULL);
+        ama10_rng_seed(&shuf_rng, m.cfg.seed ^ 0x55AAULL);
 
         for (int s = 1; s <= steps; ++s) {
-            AMA10BatchItem item;
-            if (has_ds) {
-                uint32_t idx = (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records);
-                ama10_dataset_make_batch_item(&ds, idx, &cfg, mod, toks, tgts,
-                                              vis_in, vis_tgt, vis_has,
-                                              aud_in, aud_tgt, aud_has, &item);
-            } else {
-                build_fallback_sample(s - 1, &cfg, mod, toks, tgts,
-                                      vis_in, vis_tgt, vis_has,
-                                      aud_in, aud_tgt, aud_has, &item);
+            if (progressive_qat && !qat_engaged && s >= qat_switch_step) {
+                qat_engaged = 1;
+                ama10_model_set_qat_mode(&m, 1, 1);
+                for (int w = 0; w < n_threads; ++w) ama10_model_set_qat_mode(&workers[w], 1, 1);
+                printf("  [Progressive-QAT] Step %d: Engaged Native BitNet b1.58 + QuEST FWHT!\n", s);
             }
+
+            for (int b = 0; b < batch_size; ++b) {
+                batch_ids[b] = has_ds
+                    ? (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records)
+                    : (uint32_t)((s - 1) * batch_size + b);
+            }
+
+            for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
+
+            double sum_tot = 0.0, sum_txt = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_rat = 0.0;
+            int cnt_vis = 0, cnt_aud = 0, sum_T = 0, sum_M = 0;
+
+            int b;
+#ifdef AMA10_USE_OPENMP
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
+                reduction(+:sum_tot,sum_txt,sum_vis,sum_aud,sum_rat,cnt_vis,cnt_aud,sum_T,sum_M)
+#endif
+            for (b = 0; b < batch_size; ++b) {
+                int tid = 0;
+#ifdef AMA10_USE_OPENMP
+                tid = omp_get_thread_num();
+#endif
+                BatchScratch *sc = &scratches[tid];
+                AMA10BatchItem item;
+                if (has_ds) {
+                    ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
+                                                  sc->mod, sc->toks, sc->tgts,
+                                                  sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                  sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                } else {
+                    build_fallback_sample((int)batch_ids[b], &m.cfg,
+                                          sc->mod, sc->toks, sc->tgts,
+                                          sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                          sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                }
+                uint64_t fseed = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
+                AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
+                sum_tot += r.total_loss;
+                sum_txt += r.text_ce_loss;
+                if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
+                if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
+                sum_rat += r.actual_chunk_ratio;
+                sum_T   += item.T;
+                sum_M   += r.n_chunks;
+            }
+
+            ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
 
             float lr_scale = 1.0f;
             if (s <= warmup) lr_scale = (float)s / (float)warmup;
             else {
                 float prog = (float)(s - warmup) / (float)(steps - warmup > 1 ? steps - warmup : 1);
-                lr_scale = 0.1f + 0.9f * 0.5f * (1.0f + cosf(3.14159265f * prog));
+                lr_scale = 0.08f + 0.92f * 0.5f * (1.0f + cosf(3.14159265f * prog));
             }
-
-            ama10_param_zero_grad(&m.params);
-            AMA10LossReport rep = ama10_model_forward_backward(&m, &item, cfg.recurrent_steps, 1, 0);
             float gnorm = ama10_optim_step(&opt, &m.params, lr_scale);
 
             if (s == 1 || s % log_every == 0 || s == steps) {
-                printf("  step %4d/%d | total=%.4f (text=%.4f vis=%.4f aud=%.4f ratio=%.3f [%d/%d]) | gnorm=%.2f\n",
-                       s, steps, rep.total_loss, rep.text_ce_loss,
-                       rep.vision_flow_loss, rep.audio_flow_loss,
-                       rep.actual_chunk_ratio, rep.n_chunks, item.T, gnorm);
+                double avg_tot = sum_tot / batch_size;
+                double avg_txt = sum_txt / batch_size;
+                double avg_bpb = avg_txt / 0.69314718;
+                double avg_vis = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
+                double avg_aud = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
+                double avg_rat = sum_rat / batch_size;
+                printf("  step %4d/%d | tot=%.3f txt=%.3f (BPB=%.2f) vis=%.4f aud=%.4f rat=%.2f [%d/%d] | gn=%.2f\n",
+                       s, steps, avg_tot, avg_txt, avg_bpb, avg_vis, avg_aud,
+                       avg_rat, sum_M / batch_size, sum_T / batch_size, gnorm);
                 fflush(stdout);
             }
         }
 
-        double elapsed = (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
-        printf("[Train] Finished %d steps in %.2fs (%.1f ms/step)\n",
-               steps, elapsed, (elapsed * 1000.0) / (double)(steps > 0 ? steps : 1));
+        double wall_t1 = 0.0;
+#ifdef AMA10_USE_OPENMP
+        wall_t1 = omp_get_wtime();
+#else
+        wall_t1 = (double)clock() / (double)CLOCKS_PER_SEC;
+#endif
+        double elapsed = wall_t1 - wall_t0;
+        printf("[Train] Finished %d steps (%d samples) in %.2fs (%.1f ms/step, %.1f samples/s)\n",
+               steps, steps * batch_size, elapsed,
+               (elapsed * 1000.0) / (double)(steps > 0 ? steps : 1),
+               (double)(steps * batch_size) / (elapsed > 1e-4 ? elapsed : 1e-4));
 
         const char *save_to = out_path ? out_path : ckpt_path;
         if (ama10_save_checkpoint(&m, save_to) == 0) {
@@ -265,9 +387,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        free(mod); free(toks); free(tgts);
-        free(vis_in); free(vis_tgt); free(vis_has);
-        free(aud_in); free(aud_tgt); free(aud_has);
+        free(batch_ids);
+        for (int w = 0; w < n_threads; ++w) {
+            ama10_worker_free(&workers[w]);
+            scratch_free(&scratches[w]);
+        }
+        free(workers);
+        free(scratches);
         if (has_ds) ama10_dataset_free(&ds);
         ama10_optim_free(&opt);
         ama10_model_free(&m);
@@ -282,30 +408,44 @@ int main(int argc, char **argv) {
         }
         int run_depth = depth > 0 ? depth : m.cfg.recurrent_steps;
         AMA10OptimConfig ocfg = ama10_optim_default_config();
-        ocfg.lr_muon  = 2.0e-3f;
-        ocfg.lr_adamw = 5.0e-4f;
+        ocfg.lr_muon  = 5.0e-4f;
+        ocfg.lr_adamw = 1.5e-4f;
         AMA10Optimizer opt;
         ama10_optim_init(&opt, &m.params, &ocfg);
 
-        const AMA10RLPrompt tasks[4] = {
-            { "Q: 2 + 2 = ", "4", AMA10_RL_TASK_ARITH },
-            { "Q: 7 * 6 = ", "42", AMA10_RL_TASK_ARITH },
-            { "JSON: {\"status\":", "}", AMA10_RL_TASK_JSON },
-            { "AMA-10: ", NULL, AMA10_RL_TASK_UTF8_OK }
+        /* Distinct RLVR training prompt bank (strictly disjoint from held-out audit prompts!) */
+        const AMA10RLPrompt tasks[8] = {
+            { "Q: 3 + 5 = ", "8", AMA10_RL_TASK_ARITH },
+            { "Q: 4 + 9 = ", "13", AMA10_RL_TASK_ARITH },
+            { "Q: 6 * 7 = ", "42", AMA10_RL_TASK_ARITH },
+            { "Q: 5 * 8 = ", "40", AMA10_RL_TASK_ARITH },
+            { "JSON: {\"ok\":", "}", AMA10_RL_TASK_JSON },
+            { "JSON: {\"name\":\"edge\",", "}", AMA10_RL_TASK_JSON },
+            { "Edge AI: ", NULL, AMA10_RL_TASK_UTF8_OK },
+            { "\xE6\xA8\xA1\xE5\x9E\x8B\xEF\xBC\x9A", NULL, AMA10_RL_TASK_UTF8_OK }
         };
 
-        printf("[RLVR/GRPO] Running %d GRPO verifiable-reward steps (G=4, R=%d)...\n", steps, run_depth);
+        printf("[RLVR/GRPO] Running %d GRPO verifiable-reward steps (G=%d, R=%d)...\n",
+               steps, group_size, run_depth);
         for (int s = 1; s <= steps; ++s) {
-            AMA10GRPOReport r = ama10_grpo_step(&m, &opt, &tasks[(s - 1) % 4],
-                                               4, 16, 0.7f, run_depth, 1.0f, 8000ULL + (uint64_t)s);
+            AMA10GRPOReport r = ama10_grpo_step(&m, &opt, &tasks[(s - 1) % 8],
+                                               group_size, 18, 0.65f, run_depth, 1.0f, 8000ULL + (uint64_t)s);
             if (s == 1 || s % 5 == 0 || s == steps) {
                 printf("  grpo %3d/%d | mean_reward=%.3f max_reward=%.3f | pg_loss=%.4f | gnorm=%.3f\n",
                        s, steps, r.mean_reward, r.max_reward, r.policy_loss, r.grad_norm);
+                fflush(stdout);
             }
         }
         const char *save_to = out_path ? out_path : ckpt_path;
         ama10_save_checkpoint(&m, save_to);
         printf("[RLVR/GRPO] Saved aligned checkpoint -> %s\n", save_to);
+        if (export_q_path) {
+            size_t qbytes = 0;
+            if (ama10_export_ternary_edge(&m, export_q_path, &qbytes) == 0) {
+                printf("[Export] Re-exported 2-bit ternary edge package -> %s (%zu bytes)\n",
+                       export_q_path, qbytes);
+            }
+        }
         ama10_optim_free(&opt);
         ama10_model_free(&m);
         return 0;
@@ -328,7 +468,7 @@ int main(int argc, char **argv) {
             }
         }
         int run_depth = depth > 0 ? depth : m.cfg.recurrent_steps;
-        AMA10AuditReport rep = ama10_run_production_audit(&m, has_val ? &val_ds : NULL, 64, run_depth);
+        AMA10AuditReport rep = ama10_run_production_audit(&m, has_val ? &val_ds : NULL, 128, run_depth);
         ama10_print_audit_report(&rep);
         if (report_path) {
             if (ama10_write_audit_markdown(&rep, &m, report_path) == 0) {

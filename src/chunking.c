@@ -348,6 +348,20 @@ int ama10_utf8_decode(const int *tokens, int n_tokens, char *out_utf8, int max_b
             out_utf8[n++] = (char)(unsigned char)tok;
         }
     }
+    /* Trim any incomplete trailing multi-byte UTF-8 sequence caused by byte truncation */
+    while (n > 0) {
+        int start = n - 1;
+        while (start > 0 && (((unsigned char)out_utf8[start] & 0xC0U) == 0x80U)) start--;
+        unsigned char lead = (unsigned char)out_utf8[start];
+        int expected = 1;
+        if (lead < 0x80U) expected = 1;
+        else if ((lead & 0xE0U) == 0xC0U) expected = 2;
+        else if ((lead & 0xF0U) == 0xE0U) expected = 3;
+        else if ((lead & 0xF8U) == 0xF0U) expected = 4;
+        else { n = start; continue; }
+        if (n - start < expected) { n = start; continue; }
+        break;
+    }
     if (max_bytes > 0) out_utf8[n] = '\0';
     return n;
 }

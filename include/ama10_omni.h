@@ -91,7 +91,13 @@ typedef struct {
 
 void ama10_model_init(AMA10Model *m, const AMA10Config *cfg);
 void ama10_model_free(AMA10Model *m);
+void ama10_model_set_qat_mode(AMA10Model *m, int use_qat, int use_hadamard);
 void ama10_model_print_summary(const AMA10Model *m);
+
+/* Parallel mini-batch worker clone: shares master weights read-only, owns private grads & caches */
+void ama10_worker_init(AMA10Model *worker, const AMA10Model *master);
+void ama10_worker_free(AMA10Model *worker);
+void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_workers, float scale);
 
 /* Full forward + backward pass on one interleaved omni-stream item.
    If run_backward == 0, computes forward losses only (for eval or finite-diff gradcheck).

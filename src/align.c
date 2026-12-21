@@ -217,30 +217,38 @@ float ama10_verify_completion(const char *completion, const AMA10RLPrompt *task)
     if (!completion || completion[0] == '\0') return 0.0f;
     float reward = 0.0f;
 
-    /* Base structural hygiene: valid UTF-8 & printable diversity */
+    /* Base structural hygiene: valid UTF-8 */
     int utf8_ok = is_valid_utf8((const unsigned char *)completion);
-    if (utf8_ok) reward += 0.15f;
+    if (utf8_ok) reward += 0.20f;
 
     if (task->task_type == AMA10_RL_TASK_ARITH) {
         if (task->expected_substr && strstr(completion, task->expected_substr) != NULL) {
-            reward += 0.85f;
+            reward += 0.80f;
         } else {
-            /* Partial credit for producing digits */
             for (const char *p = completion; *p; ++p) {
                 if (*p >= '0' && *p <= '9') { reward += 0.15f; break; }
             }
         }
     } else if (task->task_type == AMA10_RL_TASK_JSON) {
-        const char *lb = strchr(completion, '{');
-        const char *rb = strrchr(completion, '}');
-        const char *col = strchr(completion, ':');
-        if (lb && rb && lb < rb) reward += 0.25f;
-        if (col && lb && rb && lb < col && col < rb) reward += 0.25f;
+        /* Validate full JSON string (prompt + completion) so suffixes closing '{' are scored accurately */
+        char full[512];
+        size_t plen = task->prompt ? strlen(task->prompt) : 0;
+        size_t clen = strlen(completion);
+        if (plen + clen >= sizeof(full)) clen = sizeof(full) - plen - 1;
+        if (plen > 0) memcpy(full, task->prompt, plen);
+        memcpy(full + plen, completion, clen);
+        full[plen + clen] = '\0';
+
+        const char *lb  = strchr(full, '{');
+        const char *rb  = strchr(completion, '}'); /* completion must actually close the JSON object */
+        const char *col = strchr(full, ':');
+        if (lb && rb) reward += 0.35f;
+        if (col && lb && lb < col) reward += 0.20f;
         if (task->expected_substr && strstr(completion, task->expected_substr) != NULL) {
-            reward += 0.35f;
+            reward += 0.25f;
         }
     } else {
-        /* Multilingual UTF-8 validity + non-repetitive length */
+        /* Multilingual UTF-8 validity + non-degenerate printable diversity */
         size_t len = strlen(completion);
         int uniq[256] = {0};
         int n_uniq = 0;
@@ -248,9 +256,9 @@ float ama10_verify_completion(const char *completion, const AMA10RLPrompt *task)
             unsigned char c = (unsigned char)completion[i];
             if (!uniq[c]) { uniq[c] = 1; n_uniq++; }
         }
-        if (len >= 6 && n_uniq >= 4) reward += 0.55f;
+        if (len >= 6 && n_uniq >= 4) reward += 0.60f;
         if (task->expected_substr && strstr(completion, task->expected_substr) != NULL) {
-            reward += 0.30f;
+            reward += 0.20f;
         }
     }
 

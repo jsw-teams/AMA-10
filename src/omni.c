@@ -48,7 +48,11 @@ static void flow_head_init(AMA10FlowHead *fh, int in_dim, int cond_dim, int hidd
     fh->db2 = find_grad(params, fh->b2);
 }
 
-/* Forward + optional backward for one Rectified Flow prediction step */
+/* Forward + optional backward for one JiT/PITA Clean-Manifold (x1) Rectified Flow step:
+   x_tau = (1 - tau) * eps + tau * x_1
+   x1_hat = tau * x_tau + (1 - tau) * tanh(MLP([x_tau; cond + phi(tau)]))
+   Loss = mean((x1_hat - x_1)^2)
+   Exact ODE velocity: v(x_tau, tau) = (x1_hat - x_tau)/(1 - tau) = tanh(MLP(...)) - x_tau (singularity-free!) */
 static float flow_head_step(const AMA10FlowHead *fh,
                             const float *x_target, const float *cond,
                             float tau, const float *noise,
@@ -63,10 +67,9 @@ static float flow_head_step(const AMA10FlowHead *fh,
     float *t_emb   = ama10_alloc_f32((size_t)D);
     float *h_pre   = ama10_alloc_f32((size_t)H);
     float *h_act   = ama10_alloc_f32((size_t)H);
-    float *v_pred  = ama10_alloc_f32((size_t)P);
+    float *raw_x1  = ama10_alloc_f32((size_t)P);
 
     flow_time_embedding(tau, t_emb, D);
-    /* Straight rectified path: x_tau = (1 - tau) * eps + tau * x_1 */
     for (int i = 0; i < P; ++i) {
         cat_in[i] = (1.0f - tau) * noise[i] + tau * x_target[i];
     }
@@ -76,17 +79,18 @@ static float flow_head_step(const AMA10FlowHead *fh,
 
     ama10_linear_forward(h_pre, cat_in, fh->w1, fh->b1, 1, cat_dim, H, 0, 0);
     for (int i = 0; i < H; ++i) h_act[i] = ama10_silu(h_pre[i]);
-    ama10_linear_forward(v_pred, h_act, fh->w2, fh->b2, 1, H, P, 0, 0);
+    ama10_linear_forward(raw_x1, h_act, fh->w2, fh->b2, 1, H, P, 0, 0);
 
-    /* Target velocity v* = x_1 - eps; MSE loss = mean((v_pred - v*)^2) */
     float inv_P = 1.0f / (float)P;
     float mse = 0.0f;
-    float *dv_pred = ama10_alloc_f32((size_t)P);
+    float *draw_x1 = ama10_alloc_f32((size_t)P);
     for (int i = 0; i < P; ++i) {
-        float v_star = x_target[i] - noise[i];
-        float diff = v_pred[i] - v_star;
+        /* Direct JiT/PITA clean-manifold prediction x1_hat = tanh(raw_x1)
+           (strong gradient across all tau in [0, 1], bounded to [-1, 1]) */
+        float x1_hat = tanhf(raw_x1[i]);
+        float diff = x1_hat - x_target[i];
         mse += diff * diff * inv_P;
-        dv_pred[i] = (2.0f * diff * inv_P) * loss_scale;
+        draw_x1[i] = (2.0f * diff * inv_P * (1.0f - x1_hat * x1_hat)) * loss_scale;
     }
 
     if (run_backward) {
@@ -94,7 +98,7 @@ static float flow_head_step(const AMA10FlowHead *fh,
         float *dh_pre  = ama10_alloc_f32((size_t)H);
         float *dcat_in = ama10_alloc_f32((size_t)cat_dim);
 
-        ama10_linear_backward(dh_act, fh->dw2, fh->db2, dv_pred, h_act, fh->w2, 1, H, P, 0, 0);
+        ama10_linear_backward(dh_act, fh->dw2, fh->db2, draw_x1, h_act, fh->w2, 1, H, P, 0, 0);
         for (int i = 0; i < H; ++i) dh_pre[i] = dh_act[i] * ama10_silu_grad(h_pre[i]);
         ama10_linear_backward(dcat_in, fh->dw1, fh->db1, dh_pre, cat_in, fh->w1, 1, cat_dim, H, 0, 0);
 
@@ -109,14 +113,14 @@ static float flow_head_step(const AMA10FlowHead *fh,
     free(t_emb);
     free(h_pre);
     free(h_act);
-    free(v_pred);
-    free(dv_pred);
+    free(raw_x1);
+    free(draw_x1);
     return mse;
 }
 
-/* Velocity evaluation for ODE sampling */
-static void flow_head_velocity(const AMA10FlowHead *fh, const float *x_tau,
-                               float tau, const float *cond, float *v_out) {
+/* Clean-manifold x1 prediction & singularity-free velocity v = tanh(raw_x1) - x_tau */
+static void flow_head_predict_x1(const AMA10FlowHead *fh, const float *x_tau,
+                                 float tau, const float *cond, float *x1_out) {
     int P = fh->in_dim, D = fh->cond_dim, H = fh->hidden_dim;
     int cat_dim = P + D;
     float *cat_in = ama10_alloc_f32((size_t)cat_dim);
@@ -129,7 +133,8 @@ static void flow_head_velocity(const AMA10FlowHead *fh, const float *x_tau,
 
     ama10_linear_forward(h_pre, cat_in, fh->w1, fh->b1, 1, cat_dim, H, 0, 0);
     for (int i = 0; i < H; ++i) h_pre[i] = ama10_silu(h_pre[i]);
-    ama10_linear_forward(v_out, h_pre, fh->w2, fh->b2, 1, H, P, 0, 0);
+    ama10_linear_forward(x1_out, h_pre, fh->w2, fh->b2, 1, H, P, 0, 0);
+    for (int i = 0; i < P; ++i) x1_out[i] = tanhf(x1_out[i]);
 
     free(cat_in);
     free(t_emb);
@@ -140,32 +145,42 @@ void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
                        float *out_sample, int steps, AMA10Rng *rng) {
     if (steps < 1) steps = 4;
     int P = head->in_dim;
-    float *x  = ama10_alloc_f32((size_t)P);
-    float *v1 = ama10_alloc_f32((size_t)P);
-    float *v2 = ama10_alloc_f32((size_t)P);
-    float *xp = ama10_alloc_f32((size_t)P);
+    float *x   = ama10_alloc_f32((size_t)P);
+    float *x1a = ama10_alloc_f32((size_t)P);
+    float *x1b = ama10_alloc_f32((size_t)P);
+    float *xp  = ama10_alloc_f32((size_t)P);
 
     for (int i = 0; i < P; ++i) x[i] = ama10_rng_normal(rng);
 
-    /* 2nd-order Heun ODE integrator along straight Rectified Flow trajectory */
+    /* Singularity-free Heun 2nd-order JiT/PITA Rectified Flow ODE integration */
     float dt = 1.0f / (float)steps;
     for (int s = 0; s < steps; ++s) {
         float t0 = (float)s * dt;
         float t1 = (float)(s + 1) * dt;
-        flow_head_velocity(head, x, t0, cond, v1);
-        for (int i = 0; i < P; ++i) xp[i] = x[i] + dt * v1[i];
+        float denom0 = (1.0f - t0) > 0.15f ? (1.0f - t0) : 0.15f;
+        float denom1 = (1.0f - t1) > 0.15f ? (1.0f - t1) : 0.15f;
+        flow_head_predict_x1(head, x, t0, cond, x1a);
+        for (int i = 0; i < P; ++i) {
+            float v1 = (x1a[i] - x[i]) / denom0;
+            xp[i] = x[i] + dt * v1;
+        }
         if (s < steps - 1) {
-            flow_head_velocity(head, xp, t1, cond, v2);
-            for (int i = 0; i < P; ++i) x[i] += 0.5f * dt * (v1[i] + v2[i]);
+            flow_head_predict_x1(head, xp, t1, cond, x1b);
+            for (int i = 0; i < P; ++i) {
+                float v1 = (x1a[i] - x[i]) / denom0;
+                float v2 = (x1b[i] - xp[i]) / denom1;
+                x[i] += 0.5f * dt * (v1 + v2);
+            }
         } else {
-            memcpy(x, xp, (size_t)P * sizeof(float));
+            /* Final step snaps directly onto clean predicted manifold */
+            memcpy(x, x1a, (size_t)P * sizeof(float));
         }
     }
 
     memcpy(out_sample, x, (size_t)P * sizeof(float));
     free(x);
-    free(v1);
-    free(v2);
+    free(x1a);
+    free(x1b);
     free(xp);
 }
 
@@ -219,6 +234,101 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     m->z_core_out = ama10_alloc_f32((size_t)cfg->max_seq_len * (size_t)D);
     m->o_out_buf  = ama10_alloc_f32((size_t)cfg->max_seq_len * (size_t)D);
     m->logits_buf = ama10_alloc_f32((size_t)cfg->max_seq_len * (size_t)V);
+}
+
+void ama10_model_set_qat_mode(AMA10Model *m, int use_qat, int use_hadamard) {
+    m->cfg.use_qat_ternary = use_qat;
+    m->cfg.use_hadamard_quest = use_hadamard;
+    m->chunker.use_qat = use_qat;
+    m->chunker.use_hadamard = use_hadamard;
+    m->vis_flow.use_qat = use_qat;
+    m->vis_flow.use_hadamard = use_hadamard;
+    m->aud_flow.use_qat = use_qat;
+    m->aud_flow.use_hadamard = use_hadamard;
+    for (int l = 0; l < m->core.n_layers; ++l) {
+        m->core.layers[l].use_qat = use_qat;
+        m->core.layers[l].use_hadamard = use_hadamard;
+    }
+}
+
+/* Rebind a worker clone's data pointers to master (read-only shared) while keeping private grads/caches */
+static float *rebind_data(const AMA10ParamList *master_p, const AMA10ParamList *worker_p, const float *worker_data) {
+    for (size_t i = 0; i < worker_p->count; ++i) {
+        if (worker_p->items[i].data == worker_data) return master_p->items[i].data;
+    }
+    return (float *)worker_data;
+}
+
+void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
+    ama10_model_init(worker, &master->cfg);
+    /* Rebind every weight pointer to master's live weights (zero weight copy, shared read-only) */
+    worker->embed_byte = rebind_data(&master->params, &worker->params, worker->embed_byte);
+    worker->embed_mod  = rebind_data(&master->params, &worker->params, worker->embed_mod);
+    worker->w_vis_in   = rebind_data(&master->params, &worker->params, worker->w_vis_in);
+    worker->b_vis_in   = rebind_data(&master->params, &worker->params, worker->b_vis_in);
+    worker->w_aud_in   = rebind_data(&master->params, &worker->params, worker->w_aud_in);
+    worker->b_aud_in   = rebind_data(&master->params, &worker->params, worker->b_aud_in);
+    worker->w_lm       = rebind_data(&master->params, &worker->params, worker->w_lm);
+
+    worker->chunker.w_lconv = rebind_data(&master->params, &worker->params, worker->chunker.w_lconv);
+    worker->chunker.b_lconv = rebind_data(&master->params, &worker->params, worker->chunker.b_lconv);
+    worker->chunker.w_q     = rebind_data(&master->params, &worker->params, worker->chunker.w_q);
+    worker->chunker.w_k     = rebind_data(&master->params, &worker->params, worker->chunker.w_k);
+    worker->chunker.w_dec   = rebind_data(&master->params, &worker->params, worker->chunker.w_dec);
+    worker->chunker.g_fuse  = rebind_data(&master->params, &worker->params, worker->chunker.g_fuse);
+
+    worker->core.g_prelude = rebind_data(&master->params, &worker->params, worker->core.g_prelude);
+    worker->core.g_inj     = rebind_data(&master->params, &worker->params, worker->core.g_inj);
+    worker->core.gamma_inj = rebind_data(&master->params, &worker->params, worker->core.gamma_inj);
+    worker->core.g_coda    = rebind_data(&master->params, &worker->params, worker->core.g_coda);
+
+    for (int l = 0; l < worker->core.n_layers; ++l) {
+        AMA10Layer *ly = &worker->core.layers[l];
+        ly->g_norm1 = rebind_data(&master->params, &worker->params, ly->g_norm1);
+        ly->wq      = rebind_data(&master->params, &worker->params, ly->wq);
+        ly->wk      = rebind_data(&master->params, &worker->params, ly->wk);
+        ly->wv      = rebind_data(&master->params, &worker->params, ly->wv);
+        ly->wo      = rebind_data(&master->params, &worker->params, ly->wo);
+        if (ly->type == AMA10_LAYER_GDN) {
+            ly->wa = rebind_data(&master->params, &worker->params, ly->wa);
+            ly->ba = rebind_data(&master->params, &worker->params, ly->ba);
+            ly->wb = rebind_data(&master->params, &worker->params, ly->wb);
+            ly->bb = rebind_data(&master->params, &worker->params, ly->bb);
+        } else {
+            ly->gq_norm = rebind_data(&master->params, &worker->params, ly->gq_norm);
+            ly->gk_norm = rebind_data(&master->params, &worker->params, ly->gk_norm);
+        }
+        ly->g_norm2 = rebind_data(&master->params, &worker->params, ly->g_norm2);
+        ly->w_gate  = rebind_data(&master->params, &worker->params, ly->w_gate);
+        ly->w_up    = rebind_data(&master->params, &worker->params, ly->w_up);
+        ly->w_down  = rebind_data(&master->params, &worker->params, ly->w_down);
+    }
+
+    worker->vis_flow.w1 = rebind_data(&master->params, &worker->params, worker->vis_flow.w1);
+    worker->vis_flow.b1 = rebind_data(&master->params, &worker->params, worker->vis_flow.b1);
+    worker->vis_flow.w2 = rebind_data(&master->params, &worker->params, worker->vis_flow.w2);
+    worker->vis_flow.b2 = rebind_data(&master->params, &worker->params, worker->vis_flow.b2);
+
+    worker->aud_flow.w1 = rebind_data(&master->params, &worker->params, worker->aud_flow.w1);
+    worker->aud_flow.b1 = rebind_data(&master->params, &worker->params, worker->aud_flow.b1);
+    worker->aud_flow.w2 = rebind_data(&master->params, &worker->params, worker->aud_flow.w2);
+    worker->aud_flow.b2 = rebind_data(&master->params, &worker->params, worker->aud_flow.b2);
+}
+
+void ama10_worker_free(AMA10Model *worker) {
+    ama10_model_free(worker);
+}
+
+void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_workers, float scale) {
+    ama10_param_zero_grad(&master->params);
+    for (int w = 0; w < n_workers; ++w) {
+        for (size_t i = 0; i < master->params.count; ++i) {
+            float *dst = master->params.items[i].grad;
+            const float *src = workers[w].params.items[i].grad;
+            size_t n = master->params.items[i].numel;
+            for (size_t j = 0; j < n; ++j) dst[j] += src[j] * scale;
+        }
+    }
 }
 
 void ama10_model_free(AMA10Model *m) {

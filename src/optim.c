@@ -4,6 +4,52 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef AMA10_USE_OPENMP
+#include <omp.h>
+#endif
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define AMA10_OPT_AVX2 1
+#else
+#define AMA10_OPT_AVX2 0
+#endif
+
+static inline float opt_dot_f32(const float *a, const float *b, int n) {
+#if AMA10_OPT_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+    float res = _mm_cvtss_f32(sum);
+    for (; i < n; ++i) res += a[i] * b[i];
+    return res;
+#else
+    float res = 0.0f;
+    for (int i = 0; i < n; ++i) res += a[i] * b[i];
+    return res;
+#endif
+}
+
+static inline void opt_axpy_f32(float *y, const float *x, float alpha, int n) {
+#if AMA10_OPT_AVX2
+    __m256 va = _mm256_set1_ps(alpha);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) y[i] += alpha * x[i];
+#else
+    for (int i = 0; i < n; ++i) y[i] += alpha * x[i];
+#endif
+}
+
 AMA10OptimConfig ama10_optim_default_config(void) {
     AMA10OptimConfig c;
     c.lr_muon       = 1.5e-2f;
@@ -45,9 +91,7 @@ void ama10_optim_free(AMA10Optimizer *opt) {
 }
 
 /*
- * Quintic Newton-Schulz matrix orthogonalization (Keller Jordan / Muon 2024-2026):
- *   X <- a X + (b A + c A^2) X,  where A = X X^T (when rows <= cols)
- *   Optimal coefficients: a = 3.4445, b = -4.7750, c = 2.0315
+ * AVX2+FMA Quintic Newton-Schulz matrix orthogonalization (Keller Jordan / Muon 2024-2026)
  */
 void ama10_newton_schulz_5(float *X, int rows, int cols, int steps) {
     if (rows <= 0 || cols <= 0 || steps <= 0) return;
@@ -57,7 +101,6 @@ void ama10_newton_schulz_5(float *X, int rows, int cols, int steps) {
     float *W = ama10_alloc_f32((size_t)rows * (size_t)cols);
 
     if (rows > cols) {
-        /* Transpose so R <= C -> A is compact R x R */
         transposed = 1;
         R = cols;
         C = rows;
@@ -70,9 +113,8 @@ void ama10_newton_schulz_5(float *X, int rows, int cols, int steps) {
         memcpy(W, X, (size_t)rows * (size_t)cols * sizeof(float));
     }
 
-    /* Spectral upper bound normalization via Frobenius norm */
-    double fnorm_sq = 0.0;
     size_t RC = (size_t)R * (size_t)C;
+    double fnorm_sq = 0.0;
     for (size_t i = 0; i < RC; ++i) fnorm_sq += (double)W[i] * (double)W[i];
     float fnorm = (float)sqrt(fnorm_sq);
     if (fnorm < 1e-8f) {
@@ -92,24 +134,23 @@ void ama10_newton_schulz_5(float *X, int rows, int cols, int steps) {
     const float c =  2.0315f;
 
     for (int s = 0; s < steps; ++s) {
-        /* A = W @ W^T  [R, R] */
+        /* A = W @ W^T [R, R] (symmetric) */
         for (int i = 0; i < R; ++i) {
             const float *wi = W + (size_t)i * C;
             for (int j = i; j < R; ++j) {
-                const float *wj = W + (size_t)j * C;
-                float dot = 0.0f;
-                for (int k = 0; k < C; ++k) dot += wi[k] * wj[k];
+                float dot = opt_dot_f32(wi, W + (size_t)j * C, C);
                 A[(size_t)i * R + j] = dot;
                 A[(size_t)j * R + i] = dot;
             }
         }
 
-        /* A2 = A @ A  [R, R] */
+        /* A2 = A @ A [R, R] (symmetric, row-dot since A is symmetric!) */
         for (int i = 0; i < R; ++i) {
-            for (int j = 0; j < R; ++j) {
-                float dot = 0.0f;
-                for (int k = 0; k < R; ++k) dot += A[(size_t)i * R + k] * A[(size_t)k * R + j];
+            const float *ai = A + (size_t)i * R;
+            for (int j = i; j < R; ++j) {
+                float dot = opt_dot_f32(ai, A + (size_t)j * R, R);
                 A2[(size_t)i * R + j] = dot;
+                A2[(size_t)j * R + i] = dot;
             }
         }
 
@@ -123,9 +164,7 @@ void ama10_newton_schulz_5(float *X, int rows, int cols, int steps) {
             float *wno = Wn + (size_t)i * C;
             for (int j = 0; j < C; ++j) wno[j] = a * wi[j];
             for (int k = 0; k < R; ++k) {
-                float bik = bi[k];
-                const float *wk = W + (size_t)k * C;
-                for (int j = 0; j < C; ++j) wno[j] += bik * wk[j];
+                opt_axpy_f32(wno, W + (size_t)k * C, bi[k], C);
             }
         }
         memcpy(W, Wn, RC * sizeof(float));
@@ -154,8 +193,13 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
 
     float bc1 = 1.0f - powf(opt->cfg.beta1, (float)opt->step);
     float bc2 = 1.0f - powf(opt->cfg.beta2, (float)opt->step);
+    int n_params = (int)params->count;
 
-    for (size_t i = 0; i < params->count; ++i) {
+    int i;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic)
+#endif
+    for (i = 0; i < n_params; ++i) {
         AMA10Param *p = &params->items[i];
         float *w = p->data;
         const float *g = p->grad;
@@ -163,34 +207,34 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
         size_t n = p->numel;
 
         if (p->is_matrix_2d) {
-            /* Muon update with Nesterov lookahead + Newton-Schulz orthogonalization + RMS scale */
             float lr = opt->cfg.lr_muon * lr_scale;
             float mu = opt->cfg.muon_momentum;
             float *upd = ama10_alloc_f32(n);
 
             for (size_t j = 0; j < n; ++j) {
                 m[j] = mu * m[j] + g[j];
-                upd[j] = g[j] + mu * m[j]; /* Nesterov momentum */
+                upd[j] = g[j] + mu * m[j];
             }
 
             ama10_newton_schulz_5(upd, p->rows, p->cols, opt->cfg.ns_steps);
 
-            /* Scalable Muon (2025) aspect-ratio RMS adjustment: 0.2 * sqrt(max(rows, cols)) */
             float max_dim = (float)(p->rows > p->cols ? p->rows : p->cols);
             float scale = 0.2f * sqrtf(max_dim);
             float wd = opt->cfg.weight_decay;
+            float decay = 1.0f - lr * wd;
+            float step_sz = lr * scale;
 
             for (size_t j = 0; j < n; ++j) {
-                w[j] = w[j] * (1.0f - lr * wd) - lr * scale * upd[j];
+                w[j] = w[j] * decay - step_sz * upd[j];
             }
             free(upd);
         } else {
-            /* Standard AdamW for 1D norms, embeddings, biases, scalars */
             float lr = opt->cfg.lr_adamw * lr_scale;
             float b1 = opt->cfg.beta1;
             float b2 = opt->cfg.beta2;
             float eps = opt->cfg.eps;
             float wd = opt->cfg.weight_decay;
+            float decay = 1.0f - lr * wd;
             float *v = opt->v_buf[i];
 
             for (size_t j = 0; j < n; ++j) {
@@ -199,7 +243,7 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
                 v[j] = b2 * v[j] + (1.0f - b2) * gj * gj;
                 float m_hat = m[j] / bc1;
                 float v_hat = v[j] / bc2;
-                w[j] = w[j] * (1.0f - lr * wd) - lr * m_hat / (sqrtf(v_hat) + eps);
+                w[j] = w[j] * decay - lr * m_hat / (sqrtf(v_hat) + eps);
             }
         }
     }

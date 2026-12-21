@@ -30,10 +30,11 @@ enum {
 
 /* Model scale presets */
 typedef enum {
-    AMA10_PRESET_MICRO   = 0, /* ~0.25M params: instant CPU gradcheck & unit tests */
-    AMA10_PRESET_NANO    = 1, /* ~2.3M  params: validation-scale from-scratch run  */
-    AMA10_PRESET_VAL50M  = 2, /* ~48M   params: scaling-law & distillation study   */
-    AMA10_PRESET_EDGE1B  = 3  /* ~1.05B params: production edge any-to-any target  */
+    AMA10_PRESET_MICRO   = 0, /* ~78K   params: instant CPU gradcheck & unit tests */
+    AMA10_PRESET_NANO    = 1, /* ~0.95M params: ultra-fast CPU validation runs     */
+    AMA10_PRESET_SMALL   = 2, /* ~3.8M  params: 1MB native b1.58 edge candidate    */
+    AMA10_PRESET_VAL50M  = 3, /* ~27M   params: scaling-law & distillation study   */
+    AMA10_PRESET_EDGE1B  = 4  /* ~1.05B params: production edge any-to-any target  */
 } AMA10Preset;
 
 typedef struct {
@@ -92,6 +93,19 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.vision_patch_dim = 48; /* 4x4 RGB */
             cfg.audio_frame_dim  = 32;
             cfg.flow_hidden_dim  = 192;
+            cfg.max_seq_len      = 256;
+            break;
+        case AMA10_PRESET_SMALL:
+            cfg.d_model          = 256;
+            cfg.n_heads          = 8;
+            cfg.n_kv_heads       = 2;
+            cfg.head_dim         = 32;
+            cfg.d_ff             = 640;
+            cfg.n_core_layers    = 4;
+            cfg.recurrent_steps  = 2;
+            cfg.vision_patch_dim = 48; /* 4x4 RGB */
+            cfg.audio_frame_dim  = 32;
+            cfg.flow_hidden_dim  = 384;
             cfg.max_seq_len      = 256;
             break;
         case AMA10_PRESET_VAL50M:

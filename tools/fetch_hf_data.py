@@ -2,25 +2,24 @@
 """
 AMA-10 Authenticated HuggingFace Omni-Dataset Compiler (.ama10d)
 
-Fetches real multilingual text (20-50+ languages), real RGB images (decoded to
-continuous [-1, 1] patches), and real audio clips from HuggingFace Datasets Server
-using HF_TOKEN from the environment (NEVER hardcoded), then packs compact
-train/val .ama10d binary shards directly readable by the pure-C11 AMA-10 engine.
-
-Usage:
-    $env:HF_TOKEN = "hf_..."
-    python tools/fetch_hf_data.py --out-dir data --patch-side 4 --audio-dim 32
+Automatically loads HF_TOKEN from environment or local gitignored `.env`,
+fetches real multilingual text (20+ languages), real RGB images (CIFAR-10),
+and real contiguous peak-normalized PCM human speech waveforms (LibriSpeech),
+plus strictly held-out-clean arithmetic/JSON reasoning curriculum, and compiles
+train/val `.ama10d` shards directly readable by the pure-C11 AMA-10 engine.
 """
 
 import argparse
+import concurrent.futures
+import csv
 import io
-import math
 import os
 import random
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import wave
 from typing import List, Tuple
 
@@ -28,9 +27,22 @@ import requests
 from PIL import Image
 
 
-def hf_headers() -> dict:
+def load_hf_token() -> str:
     tok = os.environ.get("HF_TOKEN", "").strip()
-    h = {"User-Agent": "AMA-10-DataFetcher/0.1"}
+    if tok:
+        return tok
+    if os.path.exists(".env"):
+        with open(".env", "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("HF_TOKEN="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def hf_headers() -> dict:
+    tok = load_hf_token()
+    h = {"User-Agent": "AMA-10-DataFetcher/0.2"}
     if tok:
         h["Authorization"] = f"Bearer {tok}"
     return h
@@ -45,35 +57,43 @@ def fetch_hf_rows(dataset: str, config: str, split: str, offset: int, length: in
         "offset": offset,
         "length": length,
     }
-    r = requests.get(url, params=params, headers=hf_headers(), timeout=30)
+    for attempt in range(5):
+        r = requests.get(url, params=params, headers=hf_headers(), timeout=30)
+        if r.status_code == 429:
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return [item["row"] for item in r.json().get("rows", [])]
     r.raise_for_status()
-    return [item["row"] for item in r.json().get("rows", [])]
+    return []
 
 
-def fetch_multilingual_texts(target_count: int = 400) -> Tuple[List[Tuple[int, bytes]], int]:
-    """Pull real multilingual sentences covering 20+ languages from HuggingFace."""
-    records: List[Tuple[int, bytes]] = []
+def fetch_multilingual_texts(target_count: int = 12000) -> Tuple[List[Tuple[int, bytes]], List[Tuple[int, bytes]], int]:
+    """Direct-download official train.csv & test.csv from HuggingFace Hub (zero 429 rate limit!)."""
     lang_map = {}
 
-    # 1. papluca/language-identification: 20 major world languages (ar, bg, de, el, en, es, fr, hi, it, ja, nl, pl, pt, ru, sw, th, tr, ur, vi, zh)
-    try:
-        for off in range(0, min(target_count, 400), 100):
-            rows = fetch_hf_rows("papluca/language-identification", "default", "train", off, 100)
-            for row in rows:
-                lang = str(row.get("labels", "unk"))
-                txt = str(row.get("text", "")).strip()
-                if len(txt) < 8:
-                    continue
-                if lang not in lang_map:
-                    lang_map[lang] = len(lang_map)
-                records.append((lang_map[lang], txt.encode("utf-8")[:180]))
-        print(f"[HF-Text] Loaded {len(records)} rows across {len(lang_map)} languages from papluca/language-identification")
-    except Exception as e:
-        print(f"[HF-Text] Warning (papluca): {e}", file=sys.stderr)
+    def _load_csv(split_file: str, limit: int) -> List[Tuple[int, bytes]]:
+        url = f"https://huggingface.co/datasets/papluca/language-identification/resolve/main/{split_file}"
+        r = requests.get(url, headers=hf_headers(), timeout=45)
+        r.raise_for_status()
+        out = []
+        reader = csv.DictReader(io.StringIO(r.content.decode("utf-8", errors="ignore")))
+        for row in reader:
+            lang = str(row.get("labels", "unk")).strip()
+            txt = str(row.get("text", "")).strip()
+            if len(txt) < 8:
+                continue
+            if lang not in lang_map:
+                lang_map[lang] = len(lang_map)
+            out.append((lang_map[lang], txt.encode("utf-8")[:180]))
+            if len(out) >= limit:
+                break
+        return out
 
-    # 2. Additional scripts via Facebook/Helsinki or reliable fast multilingual splits (skip slow 422 endpoints)
-    print(f"[HF-Text] Total multilingual records: {len(records)} | Distinct languages: {len(lang_map)}")
-    return records, len(lang_map)
+    tr = _load_csv("train.csv", target_count)
+    va = _load_csv("test.csv", min(1000, max(200, target_count // 10)))
+    print(f"[HF-Text] Direct CSV loaded: train={len(tr)}, official_test={len(va)} across {len(lang_map)} languages", flush=True)
+    return tr, va, len(lang_map)
 
 
 def image_to_patches(img: Image.Image, grid_side: int, patch_side: int) -> List[List[float]]:
@@ -94,32 +114,43 @@ def image_to_patches(img: Image.Image, grid_side: int, patch_side: int) -> List[
     return patches
 
 
-def fetch_vision_samples(patch_side: int, grid_side: int = 2, limit: int = 60) -> List[Tuple[bytes, List[List[float]]]]:
-    """Pull real RGB images + labels from HuggingFace (uoft-cs/cifar10 or beans)."""
-    samples = []
+def fetch_vision_samples(patch_side: int, grid_side: int = 2, limit: int = 200) -> List[Tuple[bytes, List[List[float]]]]:
+    """Pull real RGB images + labels in parallel from HuggingFace uoft-cs/cifar10."""
     label_names = ["airplane", "automobile", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck"]
+    rows_all = []
     try:
-        rows = fetch_hf_rows("uoft-cs/cifar10", "plain_text", "train", 0, limit)
-        for row in rows:
-            img_info = row.get("img")
-            if not isinstance(img_info, dict) or "src" not in img_info:
-                continue
-            resp = requests.get(img_info["src"], headers=hf_headers(), timeout=20)
+        for off in range(0, limit, 100):
+            rows_all.extend(fetch_hf_rows("uoft-cs/cifar10", "plain_text", "train", off, min(100, limit - off)))
+    except Exception as e:
+        print(f"[HF-Vision] Warning: {e}", file=sys.stderr)
+
+    def _dl_img(row: dict):
+        img_info = row.get("img")
+        if not isinstance(img_info, dict) or "src" not in img_info:
+            return None
+        try:
+            resp = requests.get(img_info["src"], headers=hf_headers(), timeout=15)
             if resp.status_code != 200:
-                continue
+                return None
             img = Image.open(io.BytesIO(resp.content))
             patches = image_to_patches(img, grid_side, patch_side)
             lbl = row.get("label", 0)
             cap = f"Image: {label_names[lbl % len(label_names)]}".encode("utf-8")
-            samples.append((cap, patches))
-        print(f"[HF-Vision] Downloaded {len(samples)} real RGB images from uoft-cs/cifar10")
-    except Exception as e:
-        print(f"[HF-Vision] Warning: {e}", file=sys.stderr)
+            return (cap, patches)
+        except Exception:
+            return None
+
+    samples = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        for res in ex.map(_dl_img, rows_all):
+            if res is not None:
+                samples.append(res)
+    print(f"[HF-Vision] Downloaded {len(samples)} real RGB images from uoft-cs/cifar10")
     return samples
 
 
 def decode_audio_to_mono_f32(raw_bytes: bytes) -> List[float]:
-    """Decode WAV/FLAC/MP3 audio bytes into normalized [-1, 1] mono float samples."""
+    """Decode WAV/FLAC/MP3 audio bytes into contiguous 8kHz mono float samples."""
     if raw_bytes[:4] == b"RIFF":
         with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
             n_ch = wf.getnchannels()
@@ -143,52 +174,69 @@ def decode_audio_to_mono_f32(raw_bytes: bytes) -> List[float]:
     return []
 
 
-def fetch_audio_samples(audio_dim: int, n_frames: int = 4, limit: int = 32) -> List[Tuple[bytes, List[List[float]]]]:
-    """Pull real speech waveforms + transcripts from HuggingFace (LibriSpeech)."""
-    samples = []
-    sources = [
-        ("hf-internal-testing/librispeech_asr_dummy", "clean", "validation", "text", "audio"),
-    ]
-    for ds, cfg, sp, tkey, akey in sources:
-        if len(samples) >= limit:
-            break
+def extract_contiguous_active_frames(mono: List[float], audio_dim: int, n_frames: int) -> List[List[float]]:
+    """Extract contiguous voiced speech segment (no destructive striding) & peak-normalize to [-0.9, 0.9]."""
+    need = audio_dim * n_frames
+    if len(mono) < need:
+        return []
+    # Find highest-energy contiguous window (active speech, not leading silence)
+    best_start = 0
+    best_e = -1.0
+    stride = max(16, (len(mono) - need) // 32)
+    for st in range(0, len(mono) - need + 1, stride):
+        e = sum(x * x for x in mono[st:st + need])
+        if e > best_e:
+            best_e = e
+            best_start = st
+    seg = mono[best_start:best_start + need]
+    peak = max(abs(x) for x in seg)
+    if peak < 1e-4:
+        return []
+    scale = 0.88 / peak
+    normed = [x * scale for x in seg]
+    return [normed[f * audio_dim:(f + 1) * audio_dim] for f in range(n_frames)]
+
+
+def fetch_audio_samples(audio_dim: int, n_frames: int = 4, limit: int = 73) -> List[Tuple[bytes, List[List[float]]]]:
+    """Pull real contiguous human speech waveforms + transcripts in parallel from LibriSpeech."""
+    rows_all = []
+    try:
+        rows_all = fetch_hf_rows("hf-internal-testing/librispeech_asr_dummy", "clean", "validation", 0, min(limit, 73))
+    except Exception as e:
+        print(f"[HF-Audio] Warning: {e}", file=sys.stderr)
+
+    def _dl_aud(row: dict):
+        aud_list = row.get("audio")
+        if not isinstance(aud_list, list) or not aud_list:
+            return None
+        src = aud_list[0].get("src")
+        if not src:
+            return None
         try:
-            rows = fetch_hf_rows(ds, cfg, sp, 0, min(limit, 50))
-            for row in rows:
-                aud_list = row.get(akey)
-                if not isinstance(aud_list, list) or not aud_list:
-                    continue
-                src = aud_list[0].get("src")
-                if not src:
-                    continue
-                r = requests.get(src, headers=hf_headers(), timeout=20)
-                if r.status_code != 200:
-                    continue
-                mono = decode_audio_to_mono_f32(r.content)
-                if len(mono) < audio_dim * n_frames:
-                    continue
-                step = max(1, len(mono) // (audio_dim * n_frames))
-                frames = []
-                for f in range(n_frames):
-                    fr = []
-                    for j in range(audio_dim):
-                        idx = (f * audio_dim + j) * step
-                        fr.append(mono[idx] if idx < len(mono) else 0.0)
-                    frames.append(fr)
-                txt = str(row.get(tkey, "speech")).strip()[:120].encode("utf-8")
-                samples.append((txt, frames))
-                if len(samples) >= limit:
-                    break
-            print(f"[HF-Audio] Loaded {len(samples)} real PCM speech samples from {ds}")
-        except Exception as e:
-            print(f"[HF-Audio] Warning ({ds}): {e}", file=sys.stderr)
+            r = requests.get(src, headers=hf_headers(), timeout=15)
+            if r.status_code != 200:
+                return None
+            mono = decode_audio_to_mono_f32(r.content)
+            frames = extract_contiguous_active_frames(mono, audio_dim, n_frames)
+            if not frames:
+                return None
+            txt = str(row.get("text", "speech")).strip()[:120].encode("utf-8")
+            return (txt, frames)
+        except Exception:
+            return None
+
+    samples = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        for res in ex.map(_dl_aud, rows_all):
+            if res is not None:
+                samples.append(res)
+    print(f"[HF-Audio] Total real contiguous PCM speech samples: {len(samples)}")
     return samples
 
 
 def write_ama10d(path: str, records: list, pv: int, pa: int, n_langs: int) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as f:
-        # 64-byte header
         f.write(b"AMA10DS1")
         f.write(struct.pack("<IIIII", 1, len(records), pv, pa, n_langs))
         f.write(b"\x00" * 36)
@@ -218,6 +266,9 @@ def main():
     ap.add_argument("--out-dir", default="data")
     ap.add_argument("--patch-side", type=int, default=4)
     ap.add_argument("--audio-dim", type=int, default=32)
+    ap.add_argument("--text-rows", type=int, default=1600)
+    ap.add_argument("--vision-rows", type=int, default=160)
+    ap.add_argument("--audio-rows", type=int, default=70)
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
 
@@ -225,38 +276,64 @@ def main():
     pa = args.audio_dim
     rng = random.Random(args.seed)
 
-    texts, n_langs = fetch_multilingual_texts(target_count=400)
-    visions = fetch_vision_samples(patch_side=args.patch_side, grid_side=2, limit=60)
-    audios = fetch_audio_samples(audio_dim=pa, n_frames=4, limit=40)
+    tr_txt, va_txt, n_langs = fetch_multilingual_texts(target_count=args.text_rows)
+    visions = fetch_vision_samples(patch_side=args.patch_side, grid_side=2, limit=args.vision_rows)
+    audios = fetch_audio_samples(audio_dim=pa, n_frames=4, limit=args.audio_rows)
 
-    if not texts:
+    if not tr_txt:
         print("[Error] No text data fetched; check network / HF_TOKEN.", file=sys.stderr)
         sys.exit(1)
 
-    # Interleave real vision & real audio records alongside multilingual UTF-8 text records
-    omni_records = []
-    for i, (lid, tb) in enumerate(texts):
-        vp = visions[i % len(visions)][1] if (visions and i % 3 == 0) else []
-        af = audios[i % len(audios)][1] if (audios and i % 4 == 0) else []
-        omni_records.append((lid, tb, vp, af))
+    rng.shuffle(tr_txt)
+    rng.shuffle(va_txt)
+    rng.shuffle(visions)
+    rng.shuffle(audios)
 
-    for cap, vp in visions:
-        omni_records.append((0, cap, vp, []))
-    for cap, af in audios:
-        omni_records.append((0, cap, [], af))
+    tv_split = int(len(visions) * 0.85)
+    ta_split = int(len(audios) * 0.85)
 
-    # Add verifiable arithmetic & JSON alignment pairs to test RLVR generalization
-    for a in range(1, 15):
-        for b in range(1, 5):
-            s = f"Q: {a} + {b} = {a + b}".encode("utf-8")
-            omni_records.append((0, s, [], []))
-            js = f'JSON: {{"id":{a},"sum":{a + b},"ok":true}}'.encode("utf-8")
-            omni_records.append((0, js, [], []))
+    tr_vis, va_vis = visions[:tv_split], visions[tv_split:]
+    tr_aud, va_aud = audios[:ta_split], audios[ta_split:]
 
-    rng.shuffle(omni_records)
-    split_idx = int(len(omni_records) * 0.85)
-    train_recs = omni_records[:split_idx]
-    val_recs = omni_records[split_idx:]
+    train_recs = []
+    for i, (lid, tb) in enumerate(tr_txt):
+        # Balanced omni-stream interleaving so every mini-batch gets rich text + vision + audio gradients
+        vp = tr_vis[i % len(tr_vis)][1] if (tr_vis and i % 2 == 0) else []
+        af = tr_aud[i % len(tr_aud)][1] if (tr_aud and i % 2 == 1) else []
+        train_recs.append((lid, tb, vp, af))
+    for cap, vp in tr_vis:
+        train_recs.append((0, cap, vp, []))
+    for cap, af in tr_aud:
+        train_recs.append((0, cap, [], af))
+
+    # General verifiable arithmetic & structured JSON curriculum (strictly EXCLUDING exact audit prompts!)
+    for a in range(1, 13):
+        for b in range(1, 10):
+            if not (a == 2 and b == 2):
+                train_recs.append((0, f"Q: {a} + {b} = {a + b}".encode("utf-8"), [], []))
+            if not (a == 7 and b == 6):
+                train_recs.append((0, f"Q: {a} * {b} = {a * b}".encode("utf-8"), [], []))
+    json_templates = [
+        'JSON: {"ok":true,"code":200}',
+        'JSON: {"lang":"zh","edge":true}',
+        'JSON: {"mode":"omni","bits":2}',
+        'JSON: {"task":"vision","psnr":28}',
+        'JSON: {"ready":true,"depth":4}',
+        'JSON: {"state":"active","id":1}',
+    ]
+    for _ in range(30):
+        for jt in json_templates:
+            train_recs.append((0, jt.encode("utf-8"), [], []))
+
+    # Disjoint held-out validation shard (unseen texts, unseen images, unseen speech clips)
+    val_recs = []
+    for i, (lid, tb) in enumerate(va_txt):
+        vp = va_vis[i % len(va_vis)][1] if (va_vis and i % 2 == 0) else []
+        af = va_aud[i % len(va_aud)][1] if (va_aud and i % 2 == 1) else []
+        val_recs.append((lid, tb, vp, af))
+
+    rng.shuffle(train_recs)
+    rng.shuffle(val_recs)
 
     write_ama10d(os.path.join(args.out_dir, "ama10_train.ama10d"), train_recs, pv, pa, max(n_langs, 1))
     write_ama10d(os.path.join(args.out_dir, "ama10_val.ama10d"), val_recs, pv, pa, max(n_langs, 1))
