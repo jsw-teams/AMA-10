@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AMA10 VERSION 0.1.0 LANGUAGES C)
+project(AMA10 VERSION 2026.12.11 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ option(AMA10_NATIVE_ARCH "Enable -march=native (AVX2/FMA/NEON) optimizations" ON
 
 add_library(ama10_core STATIC
     src/tensor.c
+    src/spectral.c
     src/opencl_backend.c
     src/chunking.c
     src/core.c
@@ -18,6 +19,7 @@ add_library(ama10_core STATIC
     src/data.c
     src/align.c
     src/eval.c
+    src/runtime.c
 )
 
 target_include_directories(ama10_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

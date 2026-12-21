@@ -1,26 +1,17 @@
-# AMA-10 Production-Readiness Audit Report
+# AMA-10 (2026.12.11) Randomized Live Multimodal Gate Report
 
-## 1. Model Configuration
+- **Run Entropy Seed**: `17004957473707182414`
+- **Parameters**: `21211608` (FP32: `80.916 MB` | Native b1.58 Edge: `21.852 MB`)
+- **Hard Publish Gate**: **RELEASE_BLOCKED (Do Not Publish Weights)**
 
-- **Parameters**: `3546567` (FP32: `13.529 MB` | Native b1.58 Edge: `0.971 MB`)
-- **Backbone**: `d_model=256`, `4` core layers (3:1 Gated DeltaNet : GQA+RoPE), default recurrent depth `R=2`
-- **Quantization**: Native b1.58 QAT = `1`, QuEST FWHT = `1`
-- **Hardware Kernels**: AVX2+FMA = `ON`, OpenMP = `ON`, Throughput = `2262.5` omni-steps/s
-
-## 2. Quantitative Gate Results
-
-| Gate Metric | Measured | v1.0 Production Target | Status |
+| Gate Criterion | Measured | Threshold | Status |
 | :--- | :---: | :---: | :---: |
-| Held-out Languages | 20 | >= 20 (50-100+ goal) | PASS |
-| Multilingual UTF-8 BPB | 3.226 | <= 1.10 | FAIL |
-| Vision Flow ODE PSNR | 14.03 dB | >= 24.0 dB | FAIL |
-| Audio Flow ODE SNR | 0.21 dB | >= 15.0 dB | FAIL |
-| H-Net Dynamic Chunk Ratio | 0.350 | 0.15 - 0.70 (no collapse) | PASS |
-| Verifiable RLVR Pass Rate | 66.7% | >= 80.0% | FAIL |
-
-## 3. Release Verdict
-
-- **Pure-C11 Framework (`v0.1.0-framework`)**: **READY FOR RELEASE**
-- **Trained Checkpoint (`v1.0-production`)**: **ALPHA / VALIDATION CHECKPOINT ONLY (Not Yet Frontier Production Ready)**
-
-> **Honest Engineering Assessment**: The pure-C11 AMA-10 architecture, analytical autograd (75/75 gradchecked), AVX2/OpenMP kernels, Muon+AdamW, QuEST/b1.58 QAT, streaming `.ama10d` loader, Multi-Teacher Logits Distillation, and GRPO RLVR trainer are production-grade and verified. However, the included validation-scale weights trained locally on CPU are an **alpha validation checkpoint** -- reaching frontier v1.0 production quality (`BPB <= 1.10`, `PSNR >= 24 dB`, `RLVR >= 80%`) requires multi-billion-byte pretraining at `val50m`/`edge1b` scale with multi-teacher distillation and RLVR.
+| Anti-Injection Role Isolation | delta=0.5162 | > 0 | PASS |
+| Held-Out Languages | 20 | >= 20 | PASS |
+| Held-Out UTF-8 BPB | 2.623 | <= 1.25 | FAIL |
+| Latent Chunk JEPA Loss | 0.385 | tracking | INFO |
+| Live Predictive Entropy | 2.46 bpb | <= 2.20 | FAIL |
+| Live Distinct-2 Richness | 0.74 | >= 0.65 | PASS |
+| Live UTF-8 Validity | 100% | 100% | PASS |
+| Vision Flow PSNR | 16.43 dB | >= 22.0 dB | FAIL |
+| Audio Flow SNR | 5.00 dB | >= 12.0 dB | FAIL |

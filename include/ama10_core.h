@@ -94,6 +94,8 @@ typedef struct {
 
 typedef struct {
     int max_M;
+    int max_single_M; /* Per-sequence M cap for ragged-batched mode (== max_M in single mode) */
+    int max_B;        /* Batch capacity (1 in single mode) */
     int max_R;
     int n_layers;
     int D;
@@ -116,6 +118,8 @@ void ama10_core_free(AMA10Core *core);
 
 void ama10_core_cache_alloc(AMA10CoreCache *cache, const AMA10Core *core,
                             int max_M, int max_R);
+void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core,
+                                    int max_B, int max_single_M, int max_R);
 void ama10_core_cache_free(AMA10CoreCache *cache);
 
 void ama10_core_forward(const AMA10Core *core, AMA10CoreCache *cache,
@@ -124,6 +128,17 @@ void ama10_core_forward(const AMA10Core *core, AMA10CoreCache *cache,
 
 void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
                          const float *z_in, const float *dz_out, float *dz_in);
+
+/* Ragged-Batched RTX 4050 GPU-accelerated Forward & Backward across B sequences */
+void ama10_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
+                                const float *z_in, float *z_out,
+                                const int *M_list, const int *M_offsets, int B,
+                                int M_total, int recurrent_steps);
+
+void ama10_core_backward_batched(const AMA10Core *core, const AMA10CoreCache *cache,
+                                 const float *z_in, const float *dz_out, float *dz_in,
+                                 const int *M_list, const int *M_offsets, int B,
+                                 int M_total);
 
 #ifdef __cplusplus
 }

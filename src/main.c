@@ -5,6 +5,7 @@
 #include "ama10_align.h"
 #include "ama10_eval.h"
 #include "ama10_opencl.h"
+#include "ama10_runtime.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -97,19 +98,20 @@ static void build_fallback_sample(int sample_id, const AMA10Config *cfg,
     }
 
     item->T = pos;
-    item->mod = mod; item->tokens = toks; item->target_tokens = tgts;
+    item->mod = mod; item->role = NULL; item->tokens = toks; item->target_tokens = tgts;
     item->vis_in = vis_in; item->vis_target = vis_tgt; item->vis_has_target = vis_has;
     item->aud_in = aud_in; item->aud_target = aud_tgt; item->aud_has_target = aud_has;
 }
 
 typedef struct {
-    int   *mod, *toks, *tgts, *vis_has, *aud_has;
+    int   *mod, *role, *toks, *tgts, *vis_has, *aud_has;
     float *vis_in, *vis_tgt, *aud_in, *aud_tgt;
 } BatchScratch;
 
 static void scratch_alloc(BatchScratch *s, const AMA10Config *cfg) {
     int max_T = cfg->max_seq_len;
     s->mod     = (int *)calloc((size_t)max_T, sizeof(int));
+    s->role    = (int *)calloc((size_t)max_T, sizeof(int));
     s->toks    = (int *)calloc((size_t)max_T, sizeof(int));
     s->tgts    = (int *)calloc((size_t)max_T, sizeof(int));
     s->vis_has = (int *)calloc((size_t)max_T, sizeof(int));
@@ -121,32 +123,53 @@ static void scratch_alloc(BatchScratch *s, const AMA10Config *cfg) {
 }
 
 static void scratch_free(BatchScratch *s) {
-    free(s->mod); free(s->toks); free(s->tgts);
+    free(s->mod); free(s->role); free(s->toks); free(s->tgts);
     free(s->vis_has); free(s->aud_has);
     free(s->vis_in); free(s->vis_tgt);
     free(s->aud_in); free(s->aud_tgt);
 }
 
+/* Assign label-free Out-of-Band Structural Role Channel (50% RAW, 50% EXTERNAL->MODEL split at natural newline) */
+static void assign_labelfree_role_channel(AMA10BatchItem *item, int *role_buf, uint32_t rec_id) {
+    int T = item->T;
+    if ((rec_id & 1U) == 0U || T < 16) {
+        for (int t = 0; t < T; ++t) role_buf[t] = AMA10_ROLE_RAW;
+    } else {
+        int split = T / 3;
+        for (int t = 8; t < (T * 2) / 3; ++t) {
+            if (item->mod[t] == AMA10_MOD_TEXT && item->tokens[t] == '\n') {
+                split = t;
+                break;
+            }
+        }
+        for (int t = 0; t <= split && t < T; ++t) role_buf[t] = AMA10_ROLE_EXTERNAL;
+        for (int t = split + 1; t < T; ++t)       role_buf[t] = AMA10_ROLE_MODEL;
+    }
+    item->role = role_buf;
+}
+
 static AMA10Preset parse_preset(const char *s) {
     if (strcmp(s, "nano") == 0)   return AMA10_PRESET_NANO;
     if (strcmp(s, "small") == 0)  return AMA10_PRESET_SMALL;
+    if (strcmp(s, "medium") == 0) return AMA10_PRESET_MEDIUM;
     if (strcmp(s, "val50m") == 0) return AMA10_PRESET_VAL50M;
     if (strcmp(s, "edge1b") == 0) return AMA10_PRESET_EDGE1B;
     return AMA10_PRESET_MICRO;
 }
 
 static void print_usage(void) {
-    printf("AMA-10 v0.4.0 Pure-C11 PS-DC+CLEF + OpenCL GPU Any-to-Any Edge Framework\n");
+    printf("AMA-10 %s Pure-C11 Label-Free PS-DC+CSC+CLEF+JEPA Edge Engine\n", AMA10_VERSION_STR);
     printf("Usage:\n");
-    printf("  ama10 gpu-test [--platform P] [--device D]\n");
-    printf("  ama10 info     [--preset micro|nano|small|val50m|edge1b] [--qat] [--quest] [--no-psdc]\n");
-    printf("  ama10 train    [--preset micro|nano|small|val50m] [--data train.ama10d] [--resume ckpt.ama10]\n");
-    printf("                 [--steps N] [--batch-size B] [--depth R] [--qat] [--quest] [--progressive-qat]\n");
-    printf("                 [--no-psdc] [--gpu] [--platform P] [--device D] [--lr-muon F] [--lr-adamw F]\n");
-    printf("                 [--out ckpt.ama10] [--export-q edge.ama10q]\n");
-    printf("  ama10 rlvr     --ckpt in.ama10 [--steps N] [--group-size G] [--depth R] [--gpu] [--out out.ama10]\n");
-    printf("  ama10 audit    --ckpt in.ama10 [--val val.ama10d] [--depth R] [--gpu] [--report audit.md]\n");
-    printf("  ama10 generate --ckpt in.ama10 [--prompt TEXT] [--depth R] [--ppm out.ppm] [--wav out.wav]\n");
+    printf("  ama10 live-test --ckpt in.ama10 --val val.ama10d [--depth R] [--ppm out.ppm] [--wav out.wav] [--report audit.md]\n");
+    printf("  ama10 chat      --ckpt in.ama10 [--depth R]\n");
+    printf("  ama10 gpu-test  [--platform P] [--device D]\n");
+    printf("  ama10 info      [--preset micro|nano|small|medium|val50m|edge1b] [--qat] [--quest] [--no-psdc]\n");
+    printf("  ama10 train     [--preset micro|nano|small|medium|val50m] [--data train.ama10d] [--resume ckpt.ama10]\n");
+    printf("                  [--steps N] [--batch-size B] [--depth R] [--qat] [--quest] [--progressive-qat]\n");
+    printf("                  [--no-psdc] [--gpu] [--platform P] [--device D] [--lr-muon F] [--lr-adamw F]\n");
+    printf("                  [--out ckpt.ama10] [--export-q edge.ama10q]\n");
+    printf("  ama10 audit     --ckpt in.ama10 [--val val.ama10d] [--depth R] [--report audit.md]\n");
+    printf("  ama10 generate  --ckpt in.ama10 [--prompt TEXT] [--depth R] [--ppm out.ppm] [--wav out.wav]\n");
 }
 
 int main(int argc, char **argv) {
@@ -302,15 +325,35 @@ int main(int argc, char **argv) {
 #endif
 
         /* Allocate parallel worker clones (shared read-only weights, private grads & caches) */
+        int use_batched_gpu = ama10_ocl_is_enabled();
         AMA10Model *workers = (AMA10Model *)calloc((size_t)n_threads, sizeof(AMA10Model));
-        BatchScratch *scratches = (BatchScratch *)calloc((size_t)n_threads, sizeof(BatchScratch));
+        BatchScratch *scratches = (BatchScratch *)calloc((size_t)(use_batched_gpu ? batch_size : n_threads), sizeof(BatchScratch));
         for (int w = 0; w < n_threads; ++w) {
             ama10_worker_init(&workers[w], &m);
-            scratch_alloc(&scratches[w], &m.cfg);
+            if (use_batched_gpu) {
+                /* Batched GPU mode uses shared batch_ws caches; free unused per-worker caches */
+                ama10_core_cache_free(&workers[w].core_cache);
+                ama10_chunk_cache_free(&workers[w].chunk_cache);
+            }
         }
-
-        printf("[Train] Parallel Pure-C11 training: %d steps x batch=%d (%d OpenMP workers, Muon+AdamW)...\n",
-               steps, batch_size, n_threads);
+        int n_scratches = use_batched_gpu ? batch_size : n_threads;
+        for (int b = 0; b < n_scratches; ++b) {
+            scratch_alloc(&scratches[b], &m.cfg);
+        }
+        AMA10BatchWorkspace batch_ws;
+        memset(&batch_ws, 0, sizeof(batch_ws));
+        AMA10BatchItem *batch_items = NULL;
+        uint64_t *batch_fseeds = NULL;
+        if (use_batched_gpu) {
+            ama10_batch_workspace_init(&batch_ws, &m, batch_size);
+            batch_items  = (AMA10BatchItem *)calloc((size_t)batch_size, sizeof(AMA10BatchItem));
+            batch_fseeds = (uint64_t *)calloc((size_t)batch_size, sizeof(uint64_t));
+            printf("[Train] Ragged-Batched RTX 4050 GPU + OpenMP training: %d steps x batch=%d (%d CPU threads, Muon+AdamW)...\n",
+                   steps, batch_size, n_threads);
+        } else {
+            printf("[Train] Parallel Pure-C11 training: %d steps x batch=%d (%d OpenMP workers, Muon+AdamW)...\n",
+                   steps, batch_size, n_threads);
+        }
         double wall_t0 = 0.0;
 #ifdef AMA10_USE_OPENMP
         wall_t0 = omp_get_wtime();
@@ -342,46 +385,86 @@ int main(int argc, char **argv) {
                     : (uint32_t)((s - 1) * batch_size + b);
             }
 
-            for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
+            double avg_tot = 0.0, avg_txt = 0.0, avg_vis = 0.0, avg_aud = 0.0, avg_jepa = 0.0, avg_rat = 0.0;
+            int sum_T = 0, sum_M = 0;
 
-            double sum_tot = 0.0, sum_txt = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_rat = 0.0;
-            int cnt_vis = 0, cnt_aud = 0, sum_T = 0, sum_M = 0;
-
-            int b;
-#ifdef AMA10_USE_OPENMP
-            #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
-                reduction(+:sum_tot,sum_txt,sum_vis,sum_aud,sum_rat,cnt_vis,cnt_aud,sum_T,sum_M)
-#endif
-            for (b = 0; b < batch_size; ++b) {
-                int tid = 0;
-#ifdef AMA10_USE_OPENMP
-                tid = omp_get_thread_num();
-#endif
-                BatchScratch *sc = &scratches[tid];
-                AMA10BatchItem item;
-                if (has_ds) {
-                    ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
-                                                  sc->mod, sc->toks, sc->tgts,
-                                                  sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                                  sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
-                } else {
-                    build_fallback_sample((int)batch_ids[b], &m.cfg,
-                                          sc->mod, sc->toks, sc->tgts,
-                                          sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                          sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+            if (use_batched_gpu) {
+                for (int b = 0; b < batch_size; ++b) {
+                    BatchScratch *sc = &scratches[b];
+                    if (has_ds) {
+                        ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
+                                                      sc->mod, sc->toks, sc->tgts,
+                                                      sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                      sc->aud_in, sc->aud_tgt, sc->aud_has, &batch_items[b]);
+                        assign_labelfree_role_channel(&batch_items[b], sc->role, batch_ids[b]);
+                    } else {
+                        build_fallback_sample((int)batch_ids[b], &m.cfg,
+                                              sc->mod, sc->toks, sc->tgts,
+                                              sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                              sc->aud_in, sc->aud_tgt, sc->aud_has, &batch_items[b]);
+                    }
+                    batch_fseeds[b] = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
                 }
-                uint64_t fseed = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
-                AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
-                sum_tot += r.total_loss;
-                sum_txt += r.text_ce_loss;
-                if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
-                if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
-                sum_rat += r.actual_chunk_ratio;
-                sum_T   += item.T;
-                sum_M   += r.n_chunks;
-            }
+                int cnt_v = 0, cnt_a = 0;
+                AMA10LossReport br = ama10_model_batch_forward_backward(
+                    &m, &batch_ws, workers, n_threads, batch_items, batch_size,
+                    m.cfg.recurrent_steps, 1, batch_fseeds, &cnt_v, &cnt_a, &sum_T, &sum_M);
+                avg_tot  = br.total_loss;
+                avg_txt  = br.text_ce_loss;
+                avg_jepa = br.jepa_loss;
+                avg_vis  = br.vision_flow_loss;
+                avg_aud  = br.audio_flow_loss;
+                avg_rat  = br.actual_chunk_ratio;
+            } else {
+                for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
 
-            ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
+                double sum_tot = 0.0, sum_txt = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
+                int cnt_vis = 0, cnt_aud = 0;
+
+                int b;
+#ifdef AMA10_USE_OPENMP
+                #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
+                    reduction(+:sum_tot,sum_txt,sum_vis,sum_aud,sum_jepa,sum_rat,cnt_vis,cnt_aud,sum_T,sum_M)
+#endif
+                for (b = 0; b < batch_size; ++b) {
+                    int tid = 0;
+#ifdef AMA10_USE_OPENMP
+                    tid = omp_get_thread_num();
+#endif
+                    BatchScratch *sc = &scratches[tid];
+                    AMA10BatchItem item;
+                    if (has_ds) {
+                        ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
+                                                      sc->mod, sc->toks, sc->tgts,
+                                                      sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                      sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                        assign_labelfree_role_channel(&item, sc->role, batch_ids[b]);
+                    } else {
+                        build_fallback_sample((int)batch_ids[b], &m.cfg,
+                                              sc->mod, sc->toks, sc->tgts,
+                                              sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                              sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                    }
+                    uint64_t fseed = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
+                    AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
+                    sum_tot  += r.total_loss;
+                    sum_txt  += r.text_ce_loss;
+                    sum_jepa += r.jepa_loss;
+                    if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
+                    if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
+                    sum_rat += r.actual_chunk_ratio;
+                    sum_T   += item.T;
+                    sum_M   += r.n_chunks;
+                }
+
+                ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
+                avg_tot  = sum_tot / batch_size;
+                avg_txt  = sum_txt / batch_size;
+                avg_jepa = sum_jepa / batch_size;
+                avg_vis  = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
+                avg_aud  = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
+                avg_rat  = sum_rat / batch_size;
+            }
 
             float lr_scale = 1.0f;
             if (s <= warmup) lr_scale = (float)s / (float)warmup;
@@ -392,14 +475,9 @@ int main(int argc, char **argv) {
             float gnorm = ama10_optim_step(&opt, &m.params, lr_scale);
 
             if (s == 1 || s % log_every == 0 || s == steps) {
-                double avg_tot = sum_tot / batch_size;
-                double avg_txt = sum_txt / batch_size;
                 double avg_bpb = avg_txt / 0.69314718;
-                double avg_vis = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
-                double avg_aud = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
-                double avg_rat = sum_rat / batch_size;
-                printf("  step %4d/%d | tot=%.3f txt=%.3f (BPB=%.2f) vis=%.4f aud=%.4f rat=%.2f [%d/%d] | gn=%.2f\n",
-                       s, steps, avg_tot, avg_txt, avg_bpb, avg_vis, avg_aud,
+                printf("  step %4d/%d | tot=%.3f txt=%.3f (BPB=%.2f) jepa=%.3f vis=%.4f aud=%.4f rat=%.2f [%d/%d] | gn=%.2f\n",
+                       s, steps, avg_tot, avg_txt, avg_bpb, avg_jepa, avg_vis, avg_aud,
                        avg_rat, sum_M / batch_size, sum_T / batch_size, gnorm);
                 fflush(stdout);
             }
@@ -430,17 +508,21 @@ int main(int argc, char **argv) {
         }
 
         free(batch_ids);
-        for (int w = 0; w < n_threads; ++w) {
-            ama10_worker_free(&workers[w]);
-            scratch_free(&scratches[w]);
+        if (use_batched_gpu) {
+            ama10_batch_workspace_free(&batch_ws);
+            free(batch_items);
+            free(batch_fseeds);
         }
+        for (int w = 0; w < n_threads; ++w) ama10_worker_free(&workers[w]);
+        for (int b = 0; b < n_scratches; ++b) scratch_free(&scratches[b]);
         free(workers);
         free(scratches);
         if (has_ds) ama10_dataset_free(&ds);
         if (ama10_ocl_is_enabled()) {
             AMA10OpenCLInfo gi = ama10_ocl_get_info();
-            printf("[OpenCL] GPU Offload Stats: calls=%llu | total=%.2f GFLOPs\n",
-                   (unsigned long long)gi.gpu_calls, gi.gpu_flops / 1.0e9);
+            printf("[OpenCL] GPU Offload Stats: calls=%llu | vram_hits=%llu | total=%.2f GFLOPs\n",
+                   (unsigned long long)gi.gpu_calls, (unsigned long long)gi.vram_cache_hits,
+                   gi.gpu_flops / 1.0e9);
             ama10_ocl_shutdown();
         }
         ama10_optim_free(&opt);
@@ -463,14 +545,14 @@ int main(int argc, char **argv) {
 
         /* Distinct RLVR training prompt bank (strictly disjoint from held-out audit prompts!) */
         const AMA10RLPrompt tasks[8] = {
-            { "Q: 3 + 5 = ", "8", AMA10_RL_TASK_ARITH },
-            { "Q: 4 + 9 = ", "13", AMA10_RL_TASK_ARITH },
-            { "Q: 6 * 7 = ", "42", AMA10_RL_TASK_ARITH },
-            { "Q: 5 * 8 = ", "40", AMA10_RL_TASK_ARITH },
-            { "JSON: {\"ok\":", "}", AMA10_RL_TASK_JSON },
-            { "JSON: {\"name\":\"edge\",", "}", AMA10_RL_TASK_JSON },
-            { "Edge AI: ", NULL, AMA10_RL_TASK_UTF8_OK },
-            { "\xE6\xA8\xA1\xE5\x9E\x8B\xEF\xBC\x9A", NULL, AMA10_RL_TASK_UTF8_OK }
+            { "User: \xE8\xAE\xA1\xE7\xAE\x97 23 * 11\nAssistant: ", "253", AMA10_RL_TASK_ARITH },
+            { "User: What is 145 + 230?\nAssistant: ", "375", AMA10_RL_TASK_ARITH },
+            { "User: Calculate (12 + 8) * 9\nAssistant: ", "180", AMA10_RL_TASK_ARITH },
+            { "User: \xE8\xAE\xA1\xE7\xAE\x97 84 / 7\nAssistant: ", "12", AMA10_RL_TASK_ARITH },
+            { "User: Return JSON with ok true\nAssistant: ", "}", AMA10_RL_TASK_JSON },
+            { "User: \xE8\xBE\x93\xE5\x87\xBAJSON\xE5\x8C\x85\xE5\x90\xABlang\xE4\xB8\xBAzh\nAssistant: ", "}", AMA10_RL_TASK_JSON },
+            { "User: What is edge AI?\nAssistant: ", NULL, AMA10_RL_TASK_UTF8_OK },
+            { "User: \xE4\xBB\x80\xE4\xB9\x88\xE6\x98\xAF\xE8\xBE\xB9\xE7\xBC\x98""AI\xEF\xBC\x9F\nAssistant: ", NULL, AMA10_RL_TASK_UTF8_OK }
         };
 
         printf("[RLVR/GRPO] Running %d GRPO verifiable-reward steps (G=%d, R=%d)...\n",
@@ -496,8 +578,9 @@ int main(int argc, char **argv) {
         }
         if (ama10_ocl_is_enabled()) {
             AMA10OpenCLInfo gi = ama10_ocl_get_info();
-            printf("[OpenCL] GPU Offload Stats: calls=%llu | total=%.2f GFLOPs\n",
-                   (unsigned long long)gi.gpu_calls, gi.gpu_flops / 1.0e9);
+            printf("[OpenCL] GPU Offload Stats: calls=%llu | vram_hits=%llu | total=%.2f GFLOPs\n",
+                   (unsigned long long)gi.gpu_calls, (unsigned long long)gi.vram_cache_hits,
+                   gi.gpu_flops / 1.0e9);
             ama10_ocl_shutdown();
         }
         ama10_optim_free(&opt);
@@ -505,7 +588,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (strcmp(cmd, "audit") == 0) {
+    if (strcmp(cmd, "audit") == 0 || strcmp(cmd, "live-test") == 0) {
         AMA10Model m;
         if (ama10_load_checkpoint(&m, ckpt_path) != 0) {
             fprintf(stderr, "[Error] Failed to load checkpoint: %s\n", ckpt_path);
@@ -517,21 +600,36 @@ int main(int argc, char **argv) {
         if (val_path) {
             if (ama10_dataset_load(&val_ds, val_path) == 0) {
                 has_val = 1;
-                printf("[Audit] Loaded validation shard (%u records, %u langs) <- %s\n",
+                printf("[LiveTest] Loaded validation shard (%u records, %u langs) <- %s\n",
                        val_ds.n_records, val_ds.n_languages, val_path);
             }
         }
         int run_depth = depth > 0 ? depth : m.cfg.recurrent_steps;
-        AMA10AuditReport rep = ama10_run_production_audit(&m, has_val ? &val_ds : NULL, 128, run_depth);
+        AMA10AuditReport rep = ama10_run_live_multimodal_gate(
+            &m, has_val ? &val_ds : NULL, 128, run_depth, 0, ppm_path, wav_path);
         ama10_print_audit_report(&rep);
         if (report_path) {
             if (ama10_write_audit_markdown(&rep, &m, report_path) == 0) {
-                printf("[Audit] Wrote audit report -> %s\n", report_path);
+                printf("[LiveTest] Wrote gate report -> %s\n", report_path);
             }
         }
         if (has_val) ama10_dataset_free(&val_ds);
         ama10_model_free(&m);
+        /* Enforce Hard Publish Gate exit code: 0 = RELEASE_APPROVED, 2 = RELEASE_BLOCKED (live-test) */
+        if (strcmp(cmd, "live-test") == 0 && !rep.release_approved) return 2;
         return 0;
+    }
+
+    if (strcmp(cmd, "chat") == 0) {
+        AMA10Model m;
+        if (ama10_load_checkpoint(&m, ckpt_path) != 0) {
+            fprintf(stderr, "[Error] Failed to load checkpoint: %s\n", ckpt_path);
+            return 1;
+        }
+        int run_depth = (depth > 0) ? depth : m.cfg.recurrent_steps;
+        int rc = ama10_run_interactive_chat(&m, run_depth);
+        ama10_model_free(&m);
+        return rc;
     }
 
     if (strcmp(cmd, "generate") == 0) {
@@ -541,11 +639,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         int run_depth = (depth > 0) ? depth : m.cfg.recurrent_steps;
-        printf("[Generate] Loaded %s | Test-time recurrent depth R=%d\n", ckpt_path, run_depth);
+        printf("[Generate] AMA-10 %s | Loaded %s | Test-time recurrent depth R=%d\n",
+               AMA10_VERSION_STR, ckpt_path, run_depth);
 
-        char gen_buf[256];
-        ama10_generate_text(&m, prompt, gen_buf, (int)sizeof(gen_buf), 48, 0.3f, run_depth, 2026ULL);
+        char gen_buf[512];
+        AMA10GenStats st;
+        ama10_generate_role_isolated(&m, prompt, gen_buf, (int)sizeof(gen_buf), 120,
+                                     0.5f, 0.88f, 1.15f, run_depth, (uint64_t)time(NULL), &st);
         printf("[Text Out] %s%s\n", prompt, gen_buf);
+        printf("  [entropy=%.2f bpb | distinct2=%.2f | utf8=%s]\n",
+               st.mean_entropy_bpb, st.distinct2, st.valid_utf8 ? "OK" : "ERR");
 
         if (ppm_path) {
             int patch_side = (int)(sqrtf((float)(m.cfg.vision_patch_dim / 3)) + 0.5f);

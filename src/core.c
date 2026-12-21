@@ -5,6 +5,84 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef AMA10_USE_OPENMP
+#include <omp.h>
+#endif
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define AMA10_CORE_AVX2 1
+static inline float core_hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+static inline float core_dot_f32(const float *a, const float *b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 7 < n; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), acc);
+    float res = core_hsum256(acc);
+    for (; j < n; ++j) res += a[j] * b[j];
+    return res;
+}
+static inline float core_gdn_fwd_row(float *row_c, const float *row_p, const float *kt, const float *qt,
+                                     float alpha, float be_i, int n) {
+    __m256 va = _mm256_set1_ps(alpha);
+    __m256 vb = _mm256_set1_ps(be_i);
+    __m256 vy = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 7 < n; j += 8) {
+        __m256 s = _mm256_fmadd_ps(vb, _mm256_loadu_ps(kt + j), _mm256_mul_ps(va, _mm256_loadu_ps(row_p + j)));
+        _mm256_storeu_ps(row_c + j, s);
+        vy = _mm256_fmadd_ps(s, _mm256_loadu_ps(qt + j), vy);
+    }
+    float y_acc = core_hsum256(vy);
+    for (; j < n; ++j) {
+        float s_ij = alpha * row_p[j] + be_i * kt[j];
+        row_c[j] = s_ij;
+        y_acc += s_ij * qt[j];
+    }
+    return y_acc;
+}
+static inline void core_axpy_f32(float *y, const float *x, float a, int n) {
+    __m256 va = _mm256_set1_ps(a);
+    int j = 0;
+    for (; j + 7 < n; j += 8) {
+        _mm256_storeu_ps(y + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j)));
+    }
+    for (; j < n; ++j) y[j] += a * x[j];
+}
+static inline void core_scale_axpy_f32(float *y, float s, const float *x, float a, int n) {
+    __m256 vs = _mm256_set1_ps(s);
+    __m256 va = _mm256_set1_ps(a);
+    int j = 0;
+    for (; j + 7 < n; j += 8) {
+        _mm256_storeu_ps(y + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + j), _mm256_mul_ps(vs, _mm256_loadu_ps(y + j))));
+    }
+    for (; j < n; ++j) y[j] = s * y[j] + a * x[j];
+}
+#else
+#define AMA10_CORE_AVX2 0
+static inline float core_dot_f32(const float *a, const float *b, int n) {
+    float r = 0.0f; for (int j = 0; j < n; ++j) r += a[j] * b[j]; return r;
+}
+static inline float core_gdn_fwd_row(float *row_c, const float *row_p, const float *kt, const float *qt,
+                                     float alpha, float be_i, int n) {
+    float y = 0.0f;
+    for (int j = 0; j < n; ++j) { float s = alpha * row_p[j] + be_i * kt[j]; row_c[j] = s; y += s * qt[j]; }
+    return y;
+}
+static inline void core_axpy_f32(float *y, const float *x, float a, int n) {
+    for (int j = 0; j < n; ++j) y[j] += a * x[j];
+}
+static inline void core_scale_axpy_f32(float *y, float s, const float *x, float a, int n) {
+    for (int j = 0; j < n; ++j) y[j] = s * y[j] + a * x[j];
+}
+#endif
+
 static float *find_grad(AMA10ParamList *params, const float *data_ptr) {
     for (size_t i = 0; i < params->count; ++i) {
         if (params->items[i].data == data_ptr) return params->items[i].grad;
@@ -114,10 +192,14 @@ void ama10_core_free(AMA10Core *core) {
     core->layers = NULL;
 }
 
-void ama10_core_cache_alloc(AMA10CoreCache *cache, const AMA10Core *core,
-                            int max_M, int max_R) {
+void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core,
+                                    int max_B, int max_single_M, int max_R) {
     memset(cache, 0, sizeof(*cache));
+    if (max_B < 1) max_B = 1;
+    int max_M = max_B * max_single_M;
     cache->max_M = max_M;
+    cache->max_single_M = max_single_M;
+    cache->max_B = max_B;
     cache->max_R = max_R;
     cache->n_layers = core->n_layers;
     cache->D = core->D;
@@ -154,10 +236,11 @@ void ama10_core_cache_alloc(AMA10CoreCache *cache, const AMA10Core *core,
             if (ly->type == AMA10_LAYER_GDN) {
                 lc->a_sig      = ama10_alloc_f32((size_t)max_M * (size_t)ly->n_heads);
                 lc->b_sig      = ama10_alloc_f32((size_t)max_M * (size_t)ly->n_heads);
-                lc->gdn_states = ama10_alloc_f32((size_t)(max_M + 1) * (size_t)ly->n_heads * (size_t)ly->head_dim * (size_t)ly->head_dim);
+                /* Each sequence b has (M_b + 1) states -> total <= max_M + max_B states */
+                lc->gdn_states = ama10_alloc_f32((size_t)(max_M + max_B) * (size_t)ly->n_heads * (size_t)ly->head_dim * (size_t)ly->head_dim);
                 lc->gdn_u      = ama10_alloc_f32((size_t)max_M * (size_t)ly->n_heads * (size_t)ly->head_dim);
             } else {
-                lc->attn_probs = ama10_alloc_f32((size_t)ly->n_heads * (size_t)max_M * (size_t)max_M);
+                lc->attn_probs = ama10_alloc_f32((size_t)max_B * (size_t)ly->n_heads * (size_t)max_single_M * (size_t)max_single_M);
             }
 
             lc->mix_out  = ama10_alloc_f32(MD);
@@ -169,6 +252,11 @@ void ama10_core_cache_alloc(AMA10CoreCache *cache, const AMA10Core *core,
             lc->ff_act   = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
         }
     }
+}
+
+void ama10_core_cache_alloc(AMA10CoreCache *cache, const AMA10Core *core,
+                            int max_M, int max_R) {
+    ama10_core_cache_alloc_batched(cache, core, 1, max_M, max_R);
 }
 
 void ama10_core_cache_free(AMA10CoreCache *cache) {
@@ -254,25 +342,14 @@ static void gdn_mixer_forward(const AMA10Layer *ly, AMA10LayerCache *lc, int M) 
 
             /* u_t = S_{t-1} @ k_t */
             for (int i = 0; i < hd; ++i) {
-                const float *row = S_prev + (size_t)i * hd;
-                float acc = 0.0f;
-                for (int j = 0; j < hd; ++j) acc += row[j] * kt[j];
-                ut[i] = acc;
+                ut[i] = core_dot_f32(S_prev + (size_t)i * hd, kt, hd);
             }
 
             /* S_t = alpha * S_{t-1} + beta * (v_t - alpha * u_t) @ k_t^T, and y_t = S_t @ q_t */
             for (int i = 0; i < hd; ++i) {
-                float e_i = vt[i] - alpha * ut[i];
-                float be_i = beta * e_i;
-                const float *row_p = S_prev + (size_t)i * hd;
-                float       *row_c = S_curr + (size_t)i * hd;
-                float y_acc = 0.0f;
-                for (int j = 0; j < hd; ++j) {
-                    float s_ij = alpha * row_p[j] + be_i * kt[j];
-                    row_c[j] = s_ij;
-                    y_acc += s_ij * qt[j];
-                }
-                yt[i] = y_acc;
+                float be_i = beta * (vt[i] - alpha * ut[i]);
+                yt[i] = core_gdn_fwd_row(S_curr + (size_t)i * hd, S_prev + (size_t)i * hd,
+                                         kt, qt, alpha, be_i, hd);
             }
         }
     }
@@ -317,15 +394,10 @@ static void gdn_mixer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
             float beta  = lc->b_sig[t * H + h];
 
             /* 1. From y_t = S_t @ q_t */
-            for (int j = 0; j < hd; ++j) {
-                float acc = 0.0f;
-                for (int i = 0; i < hd; ++i) acc += S_curr[(size_t)i * hd + j] * dyt[i];
-                dqt[j] = acc;
-            }
+            for (int j = 0; j < hd; ++j) dqt[j] = 0.0f;
             for (int i = 0; i < hd; ++i) {
-                float dy_i = dyt[i];
-                float *drow = dS_h + (size_t)i * hd;
-                for (int j = 0; j < hd; ++j) drow[j] += dy_i * qt[j];
+                core_axpy_f32(dqt, S_curr + (size_t)i * hd, dyt[i], hd);
+                core_axpy_f32(dS_h + (size_t)i * hd, qt, dyt[i], hd);
             }
 
             /* 2. g_t = dS_t @ k_t, e_t = v_t - alpha * u_t */
@@ -334,11 +406,8 @@ static void gdn_mixer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
             for (int i = 0; i < hd; ++i) {
                 const float *drow = dS_h   + (size_t)i * hd;
                 const float *prow = S_prev + (size_t)i * hd;
-                float g_i = 0.0f;
-                for (int j = 0; j < hd; ++j) {
-                    g_i     += drow[j] * kt[j];
-                    d_alpha += drow[j] * prow[j];
-                }
+                float g_i = core_dot_f32(drow, kt, hd);
+                d_alpha  += core_dot_f32(drow, prow, hd);
                 g_vec[i] = g_i;
                 e_vec[i] = vt[i] - alpha * ut[i];
                 d_beta  += g_i * e_vec[i];
@@ -352,23 +421,12 @@ static void gdn_mixer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
             da_pre[t * H + h] = d_alpha * alpha * (1.0f - alpha);
             db_pre[t * H + h] = d_beta  * beta  * (1.0f - beta);
 
-            /* 3. dk_t = beta * dS_t^T @ e_t + S_{t-1}^T @ du_t */
-            for (int j = 0; j < hd; ++j) {
-                float acc = 0.0f;
-                for (int i = 0; i < hd; ++i) {
-                    acc += beta * dS_h[(size_t)i * hd + j] * e_vec[i]
-                         + S_prev[(size_t)i * hd + j] * du_vec[i];
-                }
-                dkt[j] = acc;
-            }
-
-            /* 4. Propagate dS_{t-1} = alpha * dS_t + du_t @ k_t^T */
+            /* 3. dk_t = beta * dS_t^T @ e_t + S_{t-1}^T @ du_t & 4. Propagate dS_{t-1} */
+            for (int j = 0; j < hd; ++j) dkt[j] = 0.0f;
             for (int i = 0; i < hd; ++i) {
-                float *drow = dS_h + (size_t)i * hd;
-                float du_i = du_vec[i];
-                for (int j = 0; j < hd; ++j) {
-                    drow[j] = alpha * drow[j] + du_i * kt[j];
-                }
+                core_axpy_f32(dkt, dS_h   + (size_t)i * hd, beta * e_vec[i], hd);
+                core_axpy_f32(dkt, S_prev + (size_t)i * hd, du_vec[i],       hd);
+                core_scale_axpy_f32(dS_h + (size_t)i * hd, alpha, kt, du_vec[i], hd);
             }
         }
     }
@@ -740,4 +798,518 @@ void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
     free(buf_a);
     free(buf_b);
     free(dinj_pre);
+}
+
+/* ---------------- Ragged-Batched RTX 4050 GPU-Accelerated Core Forward & Backward ---------------- */
+
+static void gdn_mixer_batched_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
+                                      const int *M_list, const int *M_offsets, int B, int M_total) {
+    int D = ly->D, H = ly->n_heads, hd = ly->head_dim;
+
+    ama10_linear_forward(lc->q, lc->norm1, ly->wq, NULL, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    ama10_linear_forward(lc->k, lc->norm1, ly->wk, NULL, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    ama10_linear_forward(lc->v, lc->norm1, ly->wv, NULL, M_total, D, D, ly->use_qat, ly->use_hadamard);
+
+    ama10_l2norm_forward(lc->q_norm, lc->q_invn, lc->q, M_total * H, hd, 1e-6f);
+    ama10_l2norm_forward(lc->k_norm, lc->k_invn, lc->k, M_total * H, hd, 1e-6f);
+
+    ama10_linear_forward(lc->a_sig, lc->norm1, ly->wa, ly->ba, M_total, D, H, 0, 0);
+    ama10_linear_forward(lc->b_sig, lc->norm1, ly->wb, ly->bb, M_total, D, H, 0, 0);
+    for (int i = 0; i < M_total * H; ++i) {
+        lc->a_sig[i] = sigmoid_f(lc->a_sig[i]);
+        lc->b_sig[i] = sigmoid_f(lc->b_sig[i]);
+    }
+
+    size_t state_stride = (size_t)H * (size_t)hd * (size_t)hd;
+    int b;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        int off = M_offsets[b];
+        int Mb  = M_list[b];
+        float *states_b = lc->gdn_states + (size_t)(off + b) * state_stride;
+        ama10_zero_f32(states_b, state_stride); /* S_0 = 0 for each sequence independently */
+
+        for (int t = 0; t < Mb; ++t) {
+            int gt = off + t;
+            const float *S_prev_all = states_b + (size_t)t * state_stride;
+            float       *S_curr_all = states_b + (size_t)(t + 1) * state_stride;
+
+            for (int h = 0; h < H; ++h) {
+                const float *S_prev = S_prev_all + (size_t)h * hd * hd;
+                float       *S_curr = S_curr_all + (size_t)h * hd * hd;
+
+                const float *qt = lc->q_norm + ((size_t)gt * H + h) * hd;
+                const float *kt = lc->k_norm + ((size_t)gt * H + h) * hd;
+                const float *vt = lc->v      + ((size_t)gt * H + h) * hd;
+                float       *ut = lc->gdn_u  + ((size_t)gt * H + h) * hd;
+                float       *yt = lc->mix_out + ((size_t)gt * H + h) * hd;
+
+                float alpha = lc->a_sig[gt * H + h];
+                float beta  = lc->b_sig[gt * H + h];
+
+                for (int i = 0; i < hd; ++i) {
+                    ut[i] = core_dot_f32(S_prev + (size_t)i * hd, kt, hd);
+                }
+                for (int i = 0; i < hd; ++i) {
+                    float be_i = beta * (vt[i] - alpha * ut[i]);
+                    yt[i] = core_gdn_fwd_row(S_curr + (size_t)i * hd, S_prev + (size_t)i * hd,
+                                             kt, qt, alpha, be_i, hd);
+                }
+            }
+        }
+    }
+}
+
+static void gdn_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
+                                       const float *dmix_out, float *dnorm1,
+                                       const int *M_list, const int *M_offsets, int B, int M_total) {
+    int D = ly->D, H = ly->n_heads, hd = ly->head_dim;
+
+    float *dq_norm = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *dk_norm = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *dv      = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *da_pre  = ama10_alloc_f32((size_t)M_total * (size_t)H);
+    float *db_pre  = ama10_alloc_f32((size_t)M_total * (size_t)H);
+
+    size_t state_stride = (size_t)H * (size_t)hd * (size_t)hd;
+    int b;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        int off = M_offsets[b];
+        int Mb  = M_list[b];
+        const float *states_b = lc->gdn_states + (size_t)(off + b) * state_stride;
+        float *dS     = ama10_alloc_f32(state_stride);
+        float *g_vec  = ama10_alloc_f32((size_t)hd);
+        float *e_vec  = ama10_alloc_f32((size_t)hd);
+        float *du_vec = ama10_alloc_f32((size_t)hd);
+
+        for (int t = Mb - 1; t >= 0; --t) {
+            int gt = off + t;
+            const float *S_prev_all = states_b + (size_t)t * state_stride;
+            const float *S_curr_all = states_b + (size_t)(t + 1) * state_stride;
+
+            for (int h = 0; h < H; ++h) {
+                const float *S_prev = S_prev_all + (size_t)h * hd * hd;
+                const float *S_curr = S_curr_all + (size_t)h * hd * hd;
+                float       *dS_h   = dS + (size_t)h * hd * hd;
+
+                const float *qt  = lc->q_norm + ((size_t)gt * H + h) * hd;
+                const float *kt  = lc->k_norm + ((size_t)gt * H + h) * hd;
+                const float *vt  = lc->v      + ((size_t)gt * H + h) * hd;
+                const float *ut  = lc->gdn_u  + ((size_t)gt * H + h) * hd;
+                const float *dyt = dmix_out   + ((size_t)gt * H + h) * hd;
+
+                float *dqt = dq_norm + ((size_t)gt * H + h) * hd;
+                float *dkt = dk_norm + ((size_t)gt * H + h) * hd;
+                float *dvt = dv      + ((size_t)gt * H + h) * hd;
+
+                float alpha = lc->a_sig[gt * H + h];
+                float beta  = lc->b_sig[gt * H + h];
+
+                for (int j = 0; j < hd; ++j) dqt[j] = 0.0f;
+                for (int i = 0; i < hd; ++i) {
+                    core_axpy_f32(dqt, S_curr + (size_t)i * hd, dyt[i], hd);
+                    core_axpy_f32(dS_h + (size_t)i * hd, qt, dyt[i], hd);
+                }
+
+                float d_beta = 0.0f, d_alpha = 0.0f;
+                for (int i = 0; i < hd; ++i) {
+                    const float *drow = dS_h   + (size_t)i * hd;
+                    const float *prow = S_prev + (size_t)i * hd;
+                    float g_i = core_dot_f32(drow, kt, hd);
+                    d_alpha  += core_dot_f32(drow, prow, hd);
+                    g_vec[i] = g_i;
+                    e_vec[i] = vt[i] - alpha * ut[i];
+                    d_beta  += g_i * e_vec[i];
+
+                    float de_i = beta * g_i;
+                    dvt[i]    = de_i;
+                    du_vec[i] = -alpha * de_i;
+                    d_alpha  -= de_i * ut[i];
+                }
+
+                da_pre[gt * H + h] = d_alpha * alpha * (1.0f - alpha);
+                db_pre[gt * H + h] = d_beta  * beta  * (1.0f - beta);
+
+                for (int j = 0; j < hd; ++j) dkt[j] = 0.0f;
+                for (int i = 0; i < hd; ++i) {
+                    core_axpy_f32(dkt, dS_h   + (size_t)i * hd, beta * e_vec[i], hd);
+                    core_axpy_f32(dkt, S_prev + (size_t)i * hd, du_vec[i],       hd);
+                    core_scale_axpy_f32(dS_h + (size_t)i * hd, alpha, kt, du_vec[i], hd);
+                }
+            }
+        }
+        free(dS); free(g_vec); free(e_vec); free(du_vec);
+    }
+
+    float *dq = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *dk = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    ama10_l2norm_backward(dq, dq_norm, lc->q_norm, lc->q_invn, M_total * H, hd);
+    ama10_l2norm_backward(dk, dk_norm, lc->k_norm, lc->k_invn, M_total * H, hd);
+
+    ama10_linear_backward(dnorm1, ly->dwq, NULL, dq, lc->norm1, ly->wq, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm1, ly->dwk, NULL, dk, lc->norm1, ly->wk, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm1, ly->dwv, NULL, dv, lc->norm1, ly->wv, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm1, ly->dwa, ly->dba, da_pre, lc->norm1, ly->wa, M_total, D, H, 0, 0);
+    ama10_linear_backward(dnorm1, ly->dwb, ly->dbb, db_pre, lc->norm1, ly->wb, M_total, D, H, 0, 0);
+
+    free(dq_norm); free(dk_norm); free(dv); free(da_pre); free(db_pre); free(dq); free(dk);
+}
+
+static void gqa_mixer_batched_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
+                                      int max_single_M, const int *M_list, const int *M_offsets,
+                                      int B, int M_total) {
+    int D = ly->D, H = ly->n_heads, KVH = ly->n_kv_heads, hd = ly->head_dim;
+    int kv_dim = KVH * hd;
+    int group = H / KVH;
+    float scale = 1.0f / sqrtf((float)hd);
+
+    ama10_linear_forward(lc->q, lc->norm1, ly->wq, NULL, M_total, D, D,      ly->use_qat, ly->use_hadamard);
+    ama10_linear_forward(lc->k, lc->norm1, ly->wk, NULL, M_total, D, kv_dim, ly->use_qat, ly->use_hadamard);
+    ama10_linear_forward(lc->v, lc->norm1, ly->wv, NULL, M_total, D, kv_dim, ly->use_qat, ly->use_hadamard);
+
+    ama10_rmsnorm_forward(lc->q_norm, lc->q_invn, lc->q, ly->gq_norm, M_total * H,   hd, 1e-5f);
+    ama10_rmsnorm_forward(lc->k_norm, lc->k_invn, lc->k, ly->gk_norm, M_total * KVH, hd, 1e-5f);
+
+    size_t attn_b_stride = (size_t)H * (size_t)max_single_M * (size_t)max_single_M;
+    int b;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        int off = M_offsets[b];
+        int Mb  = M_list[b];
+        float *qb = lc->q_norm + (size_t)off * D;
+        float *kb = lc->k_norm + (size_t)off * kv_dim;
+        const float *vb = lc->v + (size_t)off * kv_dim;
+        float *yb = lc->mix_out + (size_t)off * D;
+        float *pb = lc->attn_probs + (size_t)b * attn_b_stride;
+
+        ama10_rope_forward(qb, Mb, H,   hd, 10000.0f);
+        ama10_rope_forward(kb, Mb, KVH, hd, 10000.0f);
+
+        for (int h = 0; h < H; ++h) {
+            int kh = h / group;
+            for (int t = 0; t < Mb; ++t) {
+                const float *qt = qb + ((size_t)t * H + h) * hd;
+                float *pt = pb + ((size_t)h * Mb + t) * Mb;
+
+                float max_s = -1e30f;
+                for (int s = 0; s <= t; ++s) {
+                    const float *ks = kb + ((size_t)s * KVH + kh) * hd;
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; ++d) dot += qt[d] * ks[d];
+                    dot *= scale;
+                    pt[s] = dot;
+                    if (dot > max_s) max_s = dot;
+                }
+                float sum_e = 0.0f;
+                for (int s = 0; s <= t; ++s) {
+                    float e = expf(pt[s] - max_s);
+                    pt[s] = e;
+                    sum_e += e;
+                }
+                float inv_e = 1.0f / sum_e;
+                for (int s = 0; s <= t; ++s) pt[s] *= inv_e;
+                for (int s = t + 1; s < Mb; ++s) pt[s] = 0.0f;
+
+                float *yt = yb + ((size_t)t * H + h) * hd;
+                for (int d = 0; d < hd; ++d) yt[d] = 0.0f;
+                for (int s = 0; s <= t; ++s) {
+                    float p = pt[s];
+                    const float *vs = vb + ((size_t)s * KVH + kh) * hd;
+                    for (int d = 0; d < hd; ++d) yt[d] += p * vs[d];
+                }
+            }
+        }
+    }
+}
+
+static void gqa_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
+                                       const float *dmix_out, float *dnorm1,
+                                       int max_single_M, const int *M_list, const int *M_offsets,
+                                       int B, int M_total) {
+    int D = ly->D, H = ly->n_heads, KVH = ly->n_kv_heads, hd = ly->head_dim;
+    int kv_dim = KVH * hd;
+    int group = H / KVH;
+    float scale = 1.0f / sqrtf((float)hd);
+
+    float *dq_rope = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *dk_rope = ama10_alloc_f32((size_t)M_total * (size_t)kv_dim);
+    float *dv      = ama10_alloc_f32((size_t)M_total * (size_t)kv_dim);
+
+    size_t attn_b_stride = (size_t)H * (size_t)max_single_M * (size_t)max_single_M;
+    int b;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        int off = M_offsets[b];
+        int Mb  = M_list[b];
+        const float *qb  = lc->q_norm + (size_t)off * D;
+        const float *kb  = lc->k_norm + (size_t)off * kv_dim;
+        const float *vb  = lc->v      + (size_t)off * kv_dim;
+        const float *dyb = dmix_out   + (size_t)off * D;
+        const float *pb  = lc->attn_probs + (size_t)b * attn_b_stride;
+        float *dqb = dq_rope + (size_t)off * D;
+        float *dkb = dk_rope + (size_t)off * kv_dim;
+        float *dvb = dv      + (size_t)off * kv_dim;
+        float *dp_row = ama10_alloc_f32((size_t)Mb);
+
+        for (int h = 0; h < H; ++h) {
+            int kh = h / group;
+            for (int t = 0; t < Mb; ++t) {
+                const float *qt  = qb  + ((size_t)t * H + h) * hd;
+                const float *dyt = dyb + ((size_t)t * H + h) * hd;
+                const float *pt  = pb  + ((size_t)h * Mb + t) * Mb;
+                float       *dqt = dqb + ((size_t)t * H + h) * hd;
+
+                float sum_p_dp = 0.0f;
+                for (int s = 0; s <= t; ++s) {
+                    const float *vs = vb  + ((size_t)s * KVH + kh) * hd;
+                    float       *dvs = dvb + ((size_t)s * KVH + kh) * hd;
+                    float p = pt[s];
+                    float dp = 0.0f;
+                    for (int d = 0; d < hd; ++d) {
+                        dvs[d] += p * dyt[d];
+                        dp     += dyt[d] * vs[d];
+                    }
+                    dp_row[s] = dp;
+                    sum_p_dp += p * dp;
+                }
+                for (int s = 0; s <= t; ++s) {
+                    float ds = pt[s] * (dp_row[s] - sum_p_dp) * scale;
+                    const float *ks = kb  + ((size_t)s * KVH + kh) * hd;
+                    float       *dks = dkb + ((size_t)s * KVH + kh) * hd;
+                    for (int d = 0; d < hd; ++d) {
+                        dqt[d] += ds * ks[d];
+                        dks[d] += ds * qt[d];
+                    }
+                }
+            }
+        }
+        ama10_rope_backward(dqb, Mb, H,   hd, 10000.0f);
+        ama10_rope_backward(dkb, Mb, KVH, hd, 10000.0f);
+        free(dp_row);
+    }
+
+    float *dq = ama10_alloc_f32((size_t)M_total * (size_t)D);
+    float *dk = ama10_alloc_f32((size_t)M_total * (size_t)kv_dim);
+    ama10_rmsnorm_backward(dq, ly->dgq_norm, dq_rope, lc->q, ly->gq_norm, lc->q_invn, M_total * H,   hd);
+    ama10_rmsnorm_backward(dk, ly->dgk_norm, dk_rope, lc->k, ly->gk_norm, lc->k_invn, M_total * KVH, hd);
+
+    ama10_linear_backward(dnorm1, ly->dwq, NULL, dq, lc->norm1, ly->wq, M_total, D, D,      ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm1, ly->dwk, NULL, dk, lc->norm1, ly->wk, M_total, D, kv_dim, ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm1, ly->dwv, NULL, dv, lc->norm1, ly->wv, M_total, D, kv_dim, ly->use_qat, ly->use_hadamard);
+
+    free(dq_rope); free(dk_rope); free(dv); free(dq); free(dk);
+}
+
+static void layer_forward_batched(const AMA10Layer *ly, AMA10LayerCache *lc,
+                                  const float *x_in, float *x_out,
+                                  int max_single_M, const int *M_list, const int *M_offsets,
+                                  int B, int M_total) {
+    int D = ly->D, d_ff = ly->d_ff;
+    size_t MD = (size_t)M_total * (size_t)D;
+
+    memcpy(lc->x_in, x_in, MD * sizeof(float));
+    ama10_rmsnorm_forward(lc->norm1, lc->rstd1, lc->x_in, ly->g_norm1, M_total, D, 1e-5f);
+
+    if (ly->type == AMA10_LAYER_GDN) {
+        gdn_mixer_batched_forward(ly, lc, M_list, M_offsets, B, M_total);
+    } else {
+        gqa_mixer_batched_forward(ly, lc, max_single_M, M_list, M_offsets, B, M_total);
+    }
+
+    ama10_linear_forward(lc->post_mix, lc->mix_out, ly->wo, NULL, M_total, D, D, ly->use_qat, ly->use_hadamard);
+    for (size_t i = 0; i < MD; ++i) lc->post_mix[i] += lc->x_in[i];
+
+    ama10_rmsnorm_forward(lc->norm2, lc->rstd2, lc->post_mix, ly->g_norm2, M_total, D, 1e-5f);
+    ama10_linear_forward(lc->ff_gate, lc->norm2, ly->w_gate, NULL, M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
+    ama10_linear_forward(lc->ff_up,   lc->norm2, ly->w_up,   NULL, M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
+
+    for (size_t i = 0; i < (size_t)M_total * (size_t)d_ff; ++i) {
+        lc->ff_act[i] = ama10_silu(lc->ff_gate[i]) * lc->ff_up[i];
+    }
+
+    ama10_linear_forward(x_out, lc->ff_act, ly->w_down, NULL, M_total, d_ff, D, ly->use_qat, ly->use_hadamard);
+    for (size_t i = 0; i < MD; ++i) x_out[i] += lc->post_mix[i];
+}
+
+static void layer_backward_batched(const AMA10Layer *ly, const AMA10LayerCache *lc,
+                                   const float *dx_out, float *dx_in,
+                                   int max_single_M, const int *M_list, const int *M_offsets,
+                                   int B, int M_total) {
+    int D = ly->D, d_ff = ly->d_ff;
+    size_t MD  = (size_t)M_total * (size_t)D;
+    size_t MFF = (size_t)M_total * (size_t)d_ff;
+
+    float *dpost_mix = ama10_alloc_f32(MD);
+    float *dff_act   = ama10_alloc_f32(MFF);
+    float *dff_gate  = ama10_alloc_f32(MFF);
+    float *dff_up    = ama10_alloc_f32(MFF);
+    float *dnorm2    = ama10_alloc_f32(MD);
+    float *dmix_out  = ama10_alloc_f32(MD);
+    float *dnorm1    = ama10_alloc_f32(MD);
+
+    memcpy(dpost_mix, dx_out, MD * sizeof(float));
+    ama10_linear_backward(dff_act, ly->dw_down, NULL, dx_out, lc->ff_act, ly->w_down,
+                          M_total, d_ff, D, ly->use_qat, ly->use_hadamard);
+
+    for (size_t i = 0; i < MFF; ++i) {
+        float g = lc->ff_gate[i];
+        float u = lc->ff_up[i];
+        dff_gate[i] = dff_act[i] * u * ama10_silu_grad(g);
+        dff_up[i]   = dff_act[i] * ama10_silu(g);
+    }
+
+    ama10_linear_backward(dnorm2, ly->dw_gate, NULL, dff_gate, lc->norm2, ly->w_gate,
+                          M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
+    ama10_linear_backward(dnorm2, ly->dw_up,   NULL, dff_up,   lc->norm2, ly->w_up,
+                          M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
+    ama10_rmsnorm_backward(dpost_mix, ly->dg_norm2, dnorm2, lc->post_mix, ly->g_norm2, lc->rstd2, M_total, D);
+
+    memcpy(dx_in, dpost_mix, MD * sizeof(float));
+    ama10_linear_backward(dmix_out, ly->dwo, NULL, dpost_mix, lc->mix_out, ly->wo,
+                          M_total, D, D, ly->use_qat, ly->use_hadamard);
+
+    if (ly->type == AMA10_LAYER_GDN) {
+        gdn_mixer_batched_backward(ly, lc, dmix_out, dnorm1, M_list, M_offsets, B, M_total);
+    } else {
+        gqa_mixer_batched_backward(ly, lc, dmix_out, dnorm1, max_single_M, M_list, M_offsets, B, M_total);
+    }
+
+    ama10_rmsnorm_backward(dx_in, ly->dg_norm1, dnorm1, lc->x_in, ly->g_norm1, lc->rstd1, M_total, D);
+
+    free(dpost_mix); free(dff_act); free(dff_gate); free(dff_up);
+    free(dnorm2); free(dmix_out); free(dnorm1);
+}
+
+void ama10_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
+                                const float *z_in, float *z_out,
+                                const int *M_list, const int *M_offsets, int B,
+                                int M_total, int recurrent_steps) {
+    if (recurrent_steps < 1) recurrent_steps = 1;
+    if (recurrent_steps > cache->max_R) recurrent_steps = cache->max_R;
+    cache->last_M = M_total;
+    cache->last_R = recurrent_steps;
+
+    int D = core->D;
+    size_t MD = (size_t)M_total * (size_t)D;
+
+    ama10_rmsnorm_forward(cache->x_prelude, cache->prelude_rstd, z_in, core->g_prelude, M_total, D, 1e-5f);
+    memcpy(cache->h_states, cache->x_prelude, MD * sizeof(float));
+
+    float gamma = core->gamma_inj[0];
+    float eta   = (core->use_psdc && core->eta_fb) ? core->eta_fb[0] : 0.0f;
+    float *buf_a = ama10_alloc_f32(MD);
+    float *buf_b = ama10_alloc_f32(MD);
+
+    for (int r = 0; r < recurrent_steps; ++r) {
+        const float *h_curr = cache->h_states + (size_t)r * MD;
+        float       *h_next = cache->h_states + (size_t)(r + 1) * MD;
+        float       *ipre   = cache->inj_pre  + (size_t)r * MD;
+        float       *irstd  = cache->inj_rstd + (size_t)r * (size_t)M_total;
+        float       *iout   = cache->inj_out  + (size_t)r * MD;
+
+        if (core->use_psdc && core->eta_fb && r >= 1) {
+            const float *h_prev = cache->h_states + (size_t)(r - 1) * MD;
+            for (size_t i = 0; i < MD; ++i) {
+                ipre[i] = h_curr[i] + gamma * cache->x_prelude[i] + eta * (h_curr[i] - h_prev[i]);
+            }
+        } else {
+            for (size_t i = 0; i < MD; ++i) ipre[i] = h_curr[i] + gamma * cache->x_prelude[i];
+        }
+        ama10_rmsnorm_forward(iout, irstd, ipre, core->g_inj, M_total, D, 1e-5f);
+
+        memcpy(buf_a, iout, MD * sizeof(float));
+        for (int l = 0; l < core->n_layers; ++l) {
+            AMA10LayerCache *lc = &cache->layer_caches[r * core->n_layers + l];
+            layer_forward_batched(&core->layers[l], lc, buf_a, buf_b,
+                                  cache->max_single_M, M_list, M_offsets, B, M_total);
+            float *tmp = buf_a; buf_a = buf_b; buf_b = tmp;
+        }
+        memcpy(h_next, buf_a, MD * sizeof(float));
+    }
+
+    const float *h_final = cache->h_states + (size_t)recurrent_steps * MD;
+    ama10_rmsnorm_forward(z_out, cache->coda_rstd, h_final, core->g_coda, M_total, D, 1e-5f);
+
+    free(buf_a);
+    free(buf_b);
+}
+
+void ama10_core_backward_batched(const AMA10Core *core, const AMA10CoreCache *cache,
+                                 const float *z_in, const float *dz_out, float *dz_in,
+                                 const int *M_list, const int *M_offsets, int B,
+                                 int M_total) {
+    int R = cache->last_R;
+    int D = core->D;
+    size_t MD = (size_t)M_total * (size_t)D;
+    float gamma = core->gamma_inj[0];
+    float eta   = (core->use_psdc && core->eta_fb) ? core->eta_fb[0] : 0.0f;
+
+    float *dh         = ama10_alloc_f32(MD);
+    float *dh_skip    = ama10_alloc_f32(MD);
+    float *dx_prelude = ama10_alloc_f32(MD);
+    float *buf_a      = ama10_alloc_f32(MD);
+    float *buf_b      = ama10_alloc_f32(MD);
+    float *dinj_pre   = ama10_alloc_f32(MD);
+
+    const float *h_final = cache->h_states + (size_t)R * MD;
+    ama10_rmsnorm_backward(dh, core->dg_coda, dz_out, h_final, core->g_coda, cache->coda_rstd, M_total, D);
+
+    for (int r = R - 1; r >= 0; --r) {
+        memcpy(buf_a, dh, MD * sizeof(float));
+        for (int l = core->n_layers - 1; l >= 0; --l) {
+            const AMA10LayerCache *lc = &cache->layer_caches[r * core->n_layers + l];
+            ama10_zero_f32(buf_b, MD);
+            layer_backward_batched(&core->layers[l], lc, buf_a, buf_b,
+                                   cache->max_single_M, M_list, M_offsets, B, M_total);
+            float *tmp = buf_a; buf_a = buf_b; buf_b = tmp;
+        }
+
+        const float *ipre  = cache->inj_pre  + (size_t)r * MD;
+        const float *irstd = cache->inj_rstd + (size_t)r * (size_t)M_total;
+        ama10_zero_f32(dinj_pre, MD);
+        ama10_rmsnorm_backward(dinj_pre, core->dg_inj, buf_a, ipre, core->g_inj, irstd, M_total, D);
+
+        float dgamma_acc = 0.0f;
+        if (core->use_psdc && core->eta_fb && r >= 1) {
+            const float *h_curr = cache->h_states + (size_t)r * MD;
+            const float *h_prev = cache->h_states + (size_t)(r - 1) * MD;
+            float deta_acc = 0.0f;
+            for (size_t i = 0; i < MD; ++i) {
+                float di = dinj_pre[i];
+                dx_prelude[i] += gamma * di;
+                dgamma_acc    += di * cache->x_prelude[i];
+                deta_acc      += di * (h_curr[i] - h_prev[i]);
+                dh[i]          = (1.0f + eta) * di + dh_skip[i];
+                dh_skip[i]     = -eta * di;
+            }
+            core->deta_fb[0] += deta_acc;
+        } else {
+            for (size_t i = 0; i < MD; ++i) {
+                float di = dinj_pre[i];
+                dx_prelude[i] += gamma * di;
+                dgamma_acc    += di * cache->x_prelude[i];
+                dh[i]          = di + dh_skip[i];
+                dh_skip[i]     = 0.0f;
+            }
+        }
+        core->dgamma_inj[0] += dgamma_acc;
+    }
+
+    for (size_t i = 0; i < MD; ++i) dx_prelude[i] += dh[i];
+
+    ama10_zero_f32(dz_in, MD);
+    ama10_rmsnorm_backward(dz_in, core->dg_prelude, dx_prelude, z_in,
+                           core->g_prelude, cache->prelude_rstd, M_total, D);
+
+    free(dh); free(dh_skip); free(dx_prelude);
+    free(buf_a); free(buf_b); free(dinj_pre);
 }

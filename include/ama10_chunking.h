@@ -30,27 +30,28 @@ typedef struct {
     int    use_psdc;
 
     /* Shared encoder / router / decoder params */
-    float *w_lconv;  /* [D, 3] depthwise causal conv */
-    float *b_lconv;  /* [D]                          */
+    float *w_lconv;  /* [D, 6] multi-scale dilated causal conv (t, t-1, t-2, t-3, t-5, t-8) */
+    float *b_lconv;  /* [D]                                                                 */
     float *w_q;      /* [D, D] boundary query proj   */
     float *w_k;      /* [D, D] boundary key proj     */
     float *w_dec;    /* [D, D] dechunker output proj */
     float *g_fuse;   /* [D] final fusion RMSNorm     */
 
-    /* AMA-10 Original PS-DC params (active when use_psdc == 1) */
-    float *w_pred;   /* [D, 2] causal 1-step state predictor */
-    float *b_pred;   /* [D]                                  */
-    float *gamma_s;  /* [1] predictive surprise log-energy weight */
-    float *gamma_c;  /* [1] cosine dissimilarity weight           */
-    float *beta_mod; /* [3] modality-adaptive boundary bias       */
-    float *w_sgate;  /* [D] surprise-gated residual weight        */
-    float *b_sgate;  /* [D] surprise-gated residual bias          */
+    /* AMA-10 Original PS-DC + CSC (Causal Segment-Summary Chunking) params */
+    float *w_pred;     /* [D, 2] causal 1-step state predictor */
+    float *b_pred;     /* [D]                                  */
+    float *gamma_s;    /* [1] predictive surprise log-energy weight */
+    float *gamma_c;    /* [1] cosine dissimilarity weight           */
+    float *beta_mod;   /* [3] modality-adaptive boundary bias       */
+    float *w_sgate;    /* [D] surprise-gated residual weight        */
+    float *b_sgate;    /* [D] surprise-gated residual bias          */
+    float *alpha_pool; /* [1] CSC lossless segment-summary pooling weight */
 
     /* Corresponding gradient pointers */
     float *dw_lconv, *db_lconv;
     float *dw_q, *dw_k, *dw_dec, *dg_fuse;
     float *dw_pred, *db_pred, *dgamma_s, *dgamma_c, *dbeta_mod;
-    float *dw_sgate, *db_sgate;
+    float *dw_sgate, *db_sgate, *dalpha_pool;
 } AMA10Chunker;
 
 typedef struct {

@@ -26,6 +26,7 @@ typedef struct {
     uint64_t global_mem_bytes;
     uint64_t local_mem_bytes;
     uint64_t gpu_calls;
+    uint64_t vram_cache_hits;
     double   gpu_flops;
 } AMA10OpenCLInfo;
 
@@ -36,6 +37,7 @@ void ama10_ocl_shutdown(void);
 
 int  ama10_ocl_is_enabled(void);
 void ama10_ocl_set_enabled(int enabled);
+void ama10_ocl_invalidate_weights(void); /* Call after optimizer step to refresh VRAM weight cache */
 AMA10OpenCLInfo ama10_ocl_get_info(void);
 
 /* GPU-accelerated Linear Forward/Backward (thread-safe, persistent device scratch buffers):

@@ -1,4 +1,5 @@
 #include "ama10_optim.h"
+#include "ama10_opencl.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -55,7 +56,7 @@ AMA10OptimConfig ama10_optim_default_config(void) {
     c.lr_muon       = 1.5e-2f;
     c.lr_adamw      = 3.0e-3f;
     c.muon_momentum = 0.95f;
-    c.ns_steps      = 5;
+    c.ns_steps      = 3;
     c.beta1         = 0.9f;
     c.beta2         = 0.95f;
     c.eps           = 1e-8f;
@@ -247,5 +248,6 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
             }
         }
     }
+    ama10_ocl_invalidate_weights();
     return gnorm;
 }

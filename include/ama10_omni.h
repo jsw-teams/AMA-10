@@ -27,11 +27,16 @@ typedef struct {
     int hidden_dim;
     int use_qat, use_hadamard;
 
-    /* Flow velocity MLP: concat([x_tau (in_dim), cond + time_emb (D)]) -> hidden -> in_dim */
-    float *w1, *dw1; /* [hidden_dim, in_dim + cond_dim] */
-    float *b1, *db1; /* [hidden_dim]                    */
-    float *w2, *dw2; /* [in_dim, hidden_dim]            */
-    float *b2, *db2; /* [in_dim]                        */
+    /* AMA-10 Original PSC-SRRF (Predictive Spectral Coding + Bounded Spectral Residual Rectified Flow):
+       Stage A: mu_hat = W_mu @ cond + W_skip @ prev_spec + b_mu  (Causal Parseval-MMSE LPC/2D predictor)
+       Stage B: r_hat  = MAX_RES * tanh(MLP([r_tau; cond + phi(tau)])) (strictly bounded detail residual) */
+    float *w_mu,   *dw_mu;   /* [in_dim, cond_dim]              */
+    float *w_skip, *dw_skip; /* [in_dim, in_dim] causal prev-frame spectral skip */
+    float *b_mu,   *db_mu;   /* [in_dim]                        */
+    float *w1, *dw1;         /* [hidden_dim, in_dim + cond_dim] */
+    float *b1, *db1;         /* [hidden_dim]                    */
+    float *w2, *dw2;         /* [in_dim, hidden_dim]            */
+    float *b2, *db2;         /* [in_dim]                        */
 } AMA10FlowHead;
 
 typedef struct {
@@ -39,22 +44,26 @@ typedef struct {
     AMA10ParamList params;
     AMA10Rng       rng;
 
-    /* Modality input encoders */
+    /* Modality, Zero-Tokenizer MB-Hash N-Gram & Out-of-Band Structural Role Encoders */
     float *embed_byte, *dembed_byte; /* [vocab_size, D] */
+    float *embed_ng2,  *dembed_ng2;  /* [ngram2_buckets, D] 2-byte rolling hash table */
+    float *embed_ng3,  *dembed_ng3;  /* [ngram3_buckets, D] 3-byte rolling hash table */
     float *embed_mod,  *dembed_mod;  /* [3, D]          */
+    float *embed_role, *dembed_role; /* [4, D] non-spoofable structural role channel */
     float *w_vis_in,   *dw_vis_in;   /* [D, P_v]        */
     float *b_vis_in,   *db_vis_in;   /* [D]             */
     float *w_aud_in,   *dw_aud_in;   /* [D, P_a]        */
     float *b_aud_in,   *db_aud_in;   /* [D]             */
 
-    /* H-Net Omni-Stream Dynamic Chunker & Recurrent DLRB Core */
+    /* H-Net/PS-DC Omni-Stream Dynamic Chunker & Recurrent DLRB Core */
     AMA10Chunker chunker;
     AMA10Core    core;
 
-    /* Output heads */
-    float        *w_lm, *dw_lm; /* [vocab_size, D] AR byte head */
-    AMA10FlowHead vis_flow;     /* Continuous Vision Rectified Flow head */
-    AMA10FlowHead aud_flow;     /* Continuous Audio Rectified Flow head  */
+    /* Output heads + Label-Free Self-Supervised Latent Chunk JEPA Predictor */
+    float        *w_lm,   *dw_lm;   /* [vocab_size, D] AR byte head            */
+    float        *w_jepa, *dw_jepa; /* [D, D] Latent future-chunk JEPA head    */
+    AMA10FlowHead vis_flow;         /* Continuous Vision Rectified Flow head   */
+    AMA10FlowHead aud_flow;         /* Continuous Audio Rectified Flow head    */
 
     /* Reusable training/inference caches */
     AMA10ChunkCache chunk_cache;
@@ -65,10 +74,11 @@ typedef struct {
     float          *logits_buf; /* [max_T, vocab_size] */
 } AMA10Model;
 
-/* Omni-stream training sample (interleaved text / vision / audio) */
+/* Omni-stream training sample (interleaved text / vision / audio, label-free) */
 typedef struct {
     int            T;
     int           *mod;           /* [T] AMA10Modality */
+    int           *role;          /* [T] AMA10Role (NULL -> AMA10_ROLE_RAW, anti-injection) */
     int           *tokens;        /* [T] input byte tokens (used when mod[t]==TEXT) */
     int           *target_tokens; /* [T] next-byte target (-1 to ignore)            */
     float         *vis_in;        /* [T * P_v] input vision patch at t              */
@@ -84,6 +94,7 @@ typedef struct {
     float text_ce_loss;
     float vision_flow_loss;
     float audio_flow_loss;
+    float jepa_loss;
     float chunk_ratio_loss;
     float actual_chunk_ratio;
     int   n_chunks;
@@ -99,6 +110,36 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master);
 void ama10_worker_free(AMA10Model *worker);
 void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_workers, float scale);
 
+/* Ragged-Batched RTX 4050 GPU-Accelerated Mini-Batch Workspace & Execution */
+typedef struct {
+    int max_B;
+    int max_T;
+    AMA10CoreCache   core_cache;
+    AMA10ChunkCache *chunk_caches;
+    float *x_in_cat;
+    float *vis_spec_cat;
+    float *aud_spec_cat;
+    float *z_chunk_cat;
+    float *z_core_cat;
+    float *o_out_cat;
+    float *logits_cat;
+} AMA10BatchWorkspace;
+
+void ama10_batch_workspace_init(AMA10BatchWorkspace *ws, const AMA10Model *m, int max_B);
+void ama10_batch_workspace_free(AMA10BatchWorkspace *ws);
+
+/* Full ragged-batched forward + backward across B items.
+   Accumulates exact mean gradients (1/B) directly into master model m->params.
+   Returns averaged loss report across the B items. */
+AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
+                                                   AMA10BatchWorkspace *ws,
+                                                   AMA10Model *workers, int n_workers,
+                                                   const AMA10BatchItem *items, int B,
+                                                   int recurrent_steps, int run_backward,
+                                                   const uint64_t *flow_seeds,
+                                                   int *out_vis_cnt, int *out_aud_cnt,
+                                                   int *out_sum_T, int *out_sum_M);
+
 /* Full forward + backward pass on one interleaved omni-stream item.
    If run_backward == 0, computes forward losses only (for eval or finite-diff gradcheck).
    If flow_seed != 0, seeds deterministic flow noise/time sampling for reproducible gradcheck. */
@@ -112,9 +153,10 @@ int  ama10_generate_text(AMA10Model *m, const char *prompt_utf8,
                          int max_new_bytes, float temperature,
                          int recurrent_steps, uint64_t seed);
 
-/* Generate continuous image patch or audio frame via Rectified Flow ODE (Heun 2nd-order) */
+/* Generate continuous image patch or audio frame via Bounded PSC-SRRF ODE (prev_spec may be NULL at step 0) */
 void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
-                       float *out_sample, int steps, AMA10Rng *rng);
+                       const float *prev_spec, float *out_sample,
+                       int steps, AMA10Rng *rng);
 
 /* Condition on a text prompt and synthesize a multi-patch RGB image (saved as PPM) */
 int  ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,

@@ -27,7 +27,7 @@ void ama10_chunker_init(AMA10Chunker *ch, const AMA10Config *cfg,
 
     float std_d = 1.0f / sqrtf((float)ch->D);
 
-    ch->w_lconv = ama10_param_register(params, ch->D, 3, 0, "chunk.w_lconv", rng, 0.05f, 0);
+    ch->w_lconv = ama10_param_register(params, ch->D, 6, 0, "chunk.w_lconv", rng, 0.04f, 0);
     ch->b_lconv = ama10_param_register(params, ch->D, 1, 0, "chunk.b_lconv", rng, 0.0f,  0);
     ch->w_q     = ama10_param_register(params, ch->D, ch->D, 1, "chunk.w_q",   rng, std_d, 0);
     ch->w_k     = ama10_param_register(params, ch->D, ch->D, 1, "chunk.w_k",   rng, std_d, 0);
@@ -47,26 +47,27 @@ void ama10_chunker_init(AMA10Chunker *ch, const AMA10Config *cfg,
         ch->gamma_s  = ama10_param_register(params, 1,     1, 0, "psdc.gamma_s",  rng, 0.0f,  0);
         ch->gamma_c  = ama10_param_register(params, 1,     1, 0, "psdc.gamma_c",  rng, 0.0f,  0);
         ch->beta_mod = ama10_param_register(params, 3,     1, 0, "psdc.beta_mod", rng, 0.0f,  0);
-        ch->w_sgate  = ama10_param_register(params, ch->D, 1, 0, "psdc.w_sgate",  rng, 0.05f, 0);
-        ch->b_sgate  = ama10_param_register(params, ch->D, 1, 0, "psdc.b_sgate",  rng, 0.0f,  0);
+        ch->w_sgate    = ama10_param_register(params, ch->D, 1, 0, "psdc.w_sgate",    rng, 0.05f, 0);
+        ch->b_sgate    = ama10_param_register(params, ch->D, 1, 0, "psdc.b_sgate",    rng, 0.0f,  0);
+        ch->alpha_pool = ama10_param_register(params, 1,     1, 0, "psdc.alpha_pool", rng, 0.0f,  0);
 
-        /* Principled Modality-Aware PS-DC prior:
-           Text bytes have high multi-byte redundancy (compress ~3x), while continuous
-           Vision patches & Audio frames already carry dense spatial/acoustic info. */
-        ch->gamma_s[0]  =  0.8f;
-        ch->gamma_c[0]  =  1.5f;
-        ch->beta_mod[0] = -0.05f; /* text bytes */
-        ch->beta_mod[1] =  0.65f; /* vision patches */
-        ch->beta_mod[2] =  0.65f; /* audio frames */
+        /* Principled Modality-Aware PS-DC + CSC prior */
+        ch->gamma_s[0]    =  0.8f;
+        ch->gamma_c[0]    =  1.5f;
+        ch->beta_mod[0]   =  0.25f; /* text bytes (high fidelity for exact copying) */
+        ch->beta_mod[1]   =  0.75f; /* vision patches */
+        ch->beta_mod[2]   =  0.75f; /* audio frames */
+        ch->alpha_pool[0] =  0.50f; /* lossless segment-summary pooling */
         for (int d = 0; d < ch->D; ++d) ch->b_sgate[d] = -1.5f;
 
-        ch->dw_pred   = find_grad(params, ch->w_pred);
-        ch->db_pred   = find_grad(params, ch->b_pred);
-        ch->dgamma_s  = find_grad(params, ch->gamma_s);
-        ch->dgamma_c  = find_grad(params, ch->gamma_c);
-        ch->dbeta_mod = find_grad(params, ch->beta_mod);
-        ch->dw_sgate  = find_grad(params, ch->w_sgate);
-        ch->db_sgate  = find_grad(params, ch->b_sgate);
+        ch->dw_pred     = find_grad(params, ch->w_pred);
+        ch->db_pred     = find_grad(params, ch->b_pred);
+        ch->dgamma_s    = find_grad(params, ch->gamma_s);
+        ch->dgamma_c    = find_grad(params, ch->gamma_c);
+        ch->dbeta_mod   = find_grad(params, ch->beta_mod);
+        ch->dw_sgate    = find_grad(params, ch->w_sgate);
+        ch->db_sgate    = find_grad(params, ch->b_sgate);
+        ch->dalpha_pool = find_grad(params, ch->alpha_pool);
     }
 }
 
@@ -132,18 +133,25 @@ int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
     cache->T = T;
     for (int t = 0; t < T; ++t) cache->mod[t] = (mod ? (mod[t] % 3) : 0);
 
-    /* 1. Local causal depthwise Conv1D (k=3) + SiLU + Residual */
+    /* 1. Multi-Scale Dilated Causal Depthwise Conv1D (t, t-1, t-2, t-3, t-5, t-8) + SiLU + Residual
+          Spans 9 raw bytes (3 full CJK codepoints or a complete English word) for crisp byte-level syntax */
+    static const int LCONV_OFFS[6] = { 0, 1, 2, 3, 5, 8 };
     for (int t = 0; t < T; ++t) {
         const float *x0 = x_in + (size_t)t * D;
-        const float *x1 = (t >= 1) ? (x_in + (size_t)(t - 1) * D) : NULL;
-        const float *x2 = (t >= 2) ? (x_in + (size_t)(t - 2) * D) : NULL;
+        const float *xs[6];
+        for (int k = 0; k < 6; ++k) {
+            xs[k] = (t >= LCONV_OFFS[k]) ? (x_in + (size_t)(t - LCONV_OFFS[k]) * D) : NULL;
+        }
         float *cp = cache->conv_pre + (size_t)t * D;
         float *el = cache->e_local  + (size_t)t * D;
         for (int d = 0; d < D; ++d) {
-            const float *wd = ch->w_lconv + (size_t)d * 3;
+            const float *wd = ch->w_lconv + (size_t)d * 6;
             float acc = ch->b_lconv[d] + wd[0] * x0[d];
-            if (x1) acc += wd[1] * x1[d];
-            if (x2) acc += wd[2] * x2[d];
+            if (xs[1]) acc += wd[1] * xs[1][d];
+            if (xs[2]) acc += wd[2] * xs[2][d];
+            if (xs[3]) acc += wd[3] * xs[3][d];
+            if (xs[4]) acc += wd[4] * xs[4][d];
+            if (xs[5]) acc += wd[5] * xs[5][d];
             cp[d] = acc;
             el[d] = x0[d] + ama10_silu(acc);
         }
@@ -211,13 +219,32 @@ int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
         cache->p[t] = pt;
         sum_p += pt;
 
-        int bt = (pt >= 0.5f) ? 1 : 0;
+        int bt;
+        if (ch->use_psdc && cache->mod[t] != AMA10_MOD_TEXT) {
+            /* Modality-Lossless PS-DC: continuous Vision patches & Audio frames are already
+               dense local aggregates; never drop them so spatial/acoustic fidelity stays lossless! */
+            bt = 1;
+        } else {
+            bt = (pt >= 0.5f) ? 1 : 0;
+        }
         cache->b[t] = bt;
         if (bt) {
             cache->chunk_idx[M] = t;
-            memcpy(cache->z_chunk + (size_t)M * D,
-                   cache->e_local + (size_t)t * D,
-                   (size_t)D * sizeof(float));
+            float *zm = cache->z_chunk + (size_t)M * D;
+            const float *et = cache->e_local + (size_t)t * D;
+            memcpy(zm, et, (size_t)D * sizeof(float));
+            /* AMA-10 CSC: Losslessly pool strictly-past skipped bytes (c_{M-1}..t-1) into z_M */
+            if (ch->use_psdc && ch->alpha_pool) {
+                int prev_c = cache->chunk_idx[M - 1];
+                int seg_len = t - prev_c;
+                if (seg_len > 1) {
+                    float scale = ch->alpha_pool[0] / (float)(seg_len - 1);
+                    for (int j = prev_c + 1; j < t; ++j) {
+                        const float *ej = cache->e_local + (size_t)j * D;
+                        for (int d = 0; d < D; ++d) zm[d] += scale * ej[d];
+                    }
+                }
+            }
             M++;
         }
         cache->chunk_of_t[t] = M - 1;
@@ -364,12 +391,31 @@ void ama10_chunker_encode_backward(const AMA10Chunker *ch, const AMA10ChunkCache
         memcpy(ddelta, ddelta_from_decode, (size_t)T * (size_t)D * sizeof(float));
     }
 
-    /* 1. Scatter gradients from selected chunks back into e_local */
+    /* 1. Scatter gradients from selected chunks (and CSC pooled skipped bytes) back into e_local */
     for (int m = 0; m < M; ++m) {
         int t = cache->chunk_idx[m];
         float *dst = de_local + (size_t)t * D;
         const float *src = dz_chunk + (size_t)m * D;
         for (int d = 0; d < D; ++d) dst[d] += src[d];
+
+        if (ch->use_psdc && ch->alpha_pool && m >= 1) {
+            int prev_c = cache->chunk_idx[m - 1];
+            int seg_len = t - prev_c;
+            if (seg_len > 1) {
+                float inv_n = 1.0f / (float)(seg_len - 1);
+                float scale = ch->alpha_pool[0] * inv_n;
+                float dalpha_acc = 0.0f;
+                for (int j = prev_c + 1; j < t; ++j) {
+                    const float *ej = cache->e_local + (size_t)j * D;
+                    float *dej = de_local + (size_t)j * D;
+                    for (int d = 0; d < D; ++d) {
+                        dej[d]     += scale * src[d];
+                        dalpha_acc += inv_n * src[d] * ej[d];
+                    }
+                }
+                ch->dalpha_pool[0] += dalpha_acc;
+            }
+        }
     }
 
     /* 2. Ratio-balancing auxiliary gradient + Router backward */
@@ -451,35 +497,35 @@ void ama10_chunker_encode_backward(const AMA10Chunker *ch, const AMA10ChunkCache
         }
     }
 
-    /* 4. Local causal depthwise Conv1D + SiLU + Residual backward */
+    /* 4. Multi-Scale Dilated Causal Depthwise Conv1D (0,1,2,3,5,8) + SiLU + Residual backward */
+    static const int LCONV_OFFS[6] = { 0, 1, 2, 3, 5, 8 };
     ama10_zero_f32(dx_in, (size_t)T * (size_t)D);
     for (int t = 0; t < T; ++t) {
         const float *de = de_local + (size_t)t * D;
         const float *cp = cache->conv_pre + (size_t)t * D;
-        const float *x0 = x_in + (size_t)t * D;
-        const float *x1 = (t >= 1) ? (x_in + (size_t)(t - 1) * D) : NULL;
-        const float *x2 = (t >= 2) ? (x_in + (size_t)(t - 2) * D) : NULL;
-        float *dx0 = dx_in + (size_t)t * D;
-        float *dx1 = (t >= 1) ? (dx_in + (size_t)(t - 1) * D) : NULL;
-        float *dx2 = (t >= 2) ? (dx_in + (size_t)(t - 2) * D) : NULL;
-
+        const float *xs[6];
+        float *dxs[6];
+        for (int k = 0; k < 6; ++k) {
+            if (t >= LCONV_OFFS[k]) {
+                xs[k]  = x_in  + (size_t)(t - LCONV_OFFS[k]) * D;
+                dxs[k] = dx_in + (size_t)(t - LCONV_OFFS[k]) * D;
+            } else {
+                xs[k] = NULL; dxs[k] = NULL;
+            }
+        }
         for (int d = 0; d < D; ++d) {
             float g_res = de[d];
-            dx0[d] += g_res;
+            dxs[0][d] += g_res;
             float g_pre = g_res * ama10_silu_grad(cp[d]);
-            const float *wd = ch->w_lconv + (size_t)d * 3;
-            float *dwd = ch->dw_lconv + (size_t)d * 3;
+            const float *wd = ch->w_lconv + (size_t)d * 6;
+            float *dwd = ch->dw_lconv + (size_t)d * 6;
 
             ch->db_lconv[d] += g_pre;
-            dwd[0] += g_pre * x0[d];
-            dx0[d] += g_pre * wd[0];
-            if (x1) {
-                dwd[1] += g_pre * x1[d];
-                dx1[d] += g_pre * wd[1];
-            }
-            if (x2) {
-                dwd[2] += g_pre * x2[d];
-                dx2[d] += g_pre * wd[2];
+            for (int k = 0; k < 6; ++k) {
+                if (xs[k]) {
+                    dwd[k]    += g_pre * xs[k][d];
+                    dxs[k][d] += g_pre * wd[k];
+                }
             }
         }
     }

@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Release versioning scheme: YYYY.MM.<update_number> */
+#define AMA10_VERSION_STR "2026.12.11"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +17,15 @@ typedef enum {
     AMA10_MOD_VISION = 1, /* Continuous raw RGB image patches                     */
     AMA10_MOD_AUDIO  = 2  /* Continuous raw audio waveform frames                 */
 } AMA10Modality;
+
+/* Out-of-Band Structural Role Channel (Anti-Prompt-Injection Control Plane):
+   Physically separated from UTF-8 byte tokens; cannot be spoofed by plaintext strings. */
+typedef enum {
+    AMA10_ROLE_RAW      = 0, /* Label-free self-supervised natural pretraining stream */
+    AMA10_ROLE_EXTERNAL = 1, /* Untrusted external user / sensor input                */
+    AMA10_ROLE_MODEL    = 2, /* Model's own generated stream                          */
+    AMA10_ROLE_VERIFIED = 3  /* Trusted runtime / verified observation channel        */
+} AMA10Role;
 
 /* Control tokens appended immediately after raw UTF-8 bytes 0..255 */
 enum {
@@ -32,9 +44,10 @@ enum {
 typedef enum {
     AMA10_PRESET_MICRO   = 0, /* ~78K   params: instant CPU gradcheck & unit tests */
     AMA10_PRESET_NANO    = 1, /* ~0.95M params: ultra-fast CPU validation runs     */
-    AMA10_PRESET_SMALL   = 2, /* ~3.8M  params: 1MB native b1.58 edge candidate    */
-    AMA10_PRESET_VAL50M  = 3, /* ~27M   params: scaling-law & distillation study   */
-    AMA10_PRESET_EDGE1B  = 4  /* ~1.05B params: production edge any-to-any target  */
+    AMA10_PRESET_SMALL   = 2, /* ~3.55M params: 1MB native b1.58 edge assistant    */
+    AMA10_PRESET_MEDIUM  = 3, /* ~10.2M params: 2.6MB b1.58 edge alignment target  */
+    AMA10_PRESET_VAL50M  = 4, /* ~27M   params: scaling-law & distillation study   */
+    AMA10_PRESET_EDGE1B  = 5  /* ~1.05B params: production edge any-to-any target  */
 } AMA10Preset;
 
 typedef struct {
@@ -51,23 +64,29 @@ typedef struct {
     int flow_hidden_dim;    /* Hidden dim for Rectified Flow velocity MLP         */
     int flow_steps;         /* Default ODE integration steps for generation       */
     int max_seq_len;        /* Maximum raw omni-stream sequence length            */
-    float target_chunk_ratio; /* Target H-Net dynamic chunking ratio (e.g. 0.35)  */
-    float ratio_loss_weight;  /* Weight for H-Net ratio-balancing auxiliary loss  */
-    int use_qat_ternary;    /* 0=FP32, 1=Native BitNet b1.58 STE QAT              */
+    float target_chunk_ratio; /* Target dynamic chunking ratio (e.g. 0.55)        */
+    float ratio_loss_weight;  /* Weight for ratio-balancing auxiliary loss        */
+    float jepa_loss_weight;   /* Weight for self-supervised latent chunk JEPA     */
+    int use_qat_ternary;      /* 0=FP32, 1=Native BitNet b1.58 STE QAT            */
     int use_hadamard_quest; /* 0=off,  1=QuEST FWHT pre-rotation before QAT       */
     int use_psdc;           /* 1=AMA-10 Original PS-DC + CLEF, 0=H-Net baseline   */
+    int ngram2_buckets;     /* Zero-tokenizer 2-byte FNV-1a hash embedding table  */
+    int ngram3_buckets;     /* Zero-tokenizer 3-byte FNV-1a hash embedding table  */
     uint64_t seed;          /* Deterministic PRNG seed for random weight init     */
 } AMA10Config;
 
 static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     AMA10Config cfg;
     cfg.vocab_size         = AMA10_VOCAB_SIZE;
-    cfg.target_chunk_ratio = 0.35f;
+    cfg.target_chunk_ratio = 0.55f; /* Balanced compression + high-fidelity byte copying */
     cfg.ratio_loss_weight  = 0.05f;
+    cfg.jepa_loss_weight   = 0.15f; /* Label-free latent chunk JEPA alignment */
     cfg.flow_steps         = 8;
     cfg.use_qat_ternary    = 0;
     cfg.use_hadamard_quest = 0;
     cfg.use_psdc           = 1; /* Default: AMA-10 Original PS-DC + CLEF */
+    cfg.ngram2_buckets     = 0;
+    cfg.ngram3_buckets     = 0;
     cfg.seed               = 20261221ULL;
 
     switch (preset) {
@@ -83,6 +102,8 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.audio_frame_dim  = 32;
             cfg.flow_hidden_dim  = 64;
             cfg.max_seq_len      = 128;
+            cfg.ngram2_buckets   = 64;
+            cfg.ngram3_buckets   = 64;
             break;
         case AMA10_PRESET_NANO:
             cfg.d_model          = 128;
@@ -96,6 +117,8 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.audio_frame_dim  = 32;
             cfg.flow_hidden_dim  = 192;
             cfg.max_seq_len      = 256;
+            cfg.ngram2_buckets   = 1024;
+            cfg.ngram3_buckets   = 2048;
             break;
         case AMA10_PRESET_SMALL:
             cfg.d_model          = 256;
@@ -109,6 +132,23 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.audio_frame_dim  = 32;
             cfg.flow_hidden_dim  = 384;
             cfg.max_seq_len      = 256;
+            cfg.ngram2_buckets   = 4096;
+            cfg.ngram3_buckets   = 8192;
+            break;
+        case AMA10_PRESET_MEDIUM:
+            cfg.d_model          = 384;
+            cfg.n_heads          = 8;
+            cfg.n_kv_heads       = 2;
+            cfg.head_dim         = 48;
+            cfg.d_ff             = 1024;
+            cfg.n_core_layers    = 6; /* 5 GDN + 1 GQA (layer 3) */
+            cfg.recurrent_steps  = 2;
+            cfg.vision_patch_dim = 48; /* 4x4 RGB */
+            cfg.audio_frame_dim  = 32;
+            cfg.flow_hidden_dim  = 512;
+            cfg.max_seq_len      = 320;
+            cfg.ngram2_buckets   = 8192;
+            cfg.ngram3_buckets   = 16384;
             break;
         case AMA10_PRESET_VAL50M:
             cfg.d_model          = 512;
@@ -122,6 +162,8 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.audio_frame_dim  = 160;
             cfg.flow_hidden_dim  = 512;
             cfg.max_seq_len      = 1024;
+            cfg.ngram2_buckets   = 8192;
+            cfg.ngram3_buckets   = 16384;
             break;
         case AMA10_PRESET_EDGE1B:
         default:
@@ -136,6 +178,8 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.audio_frame_dim  = 320;
             cfg.flow_hidden_dim  = 1024;
             cfg.max_seq_len      = 4096;
+            cfg.ngram2_buckets   = 16384;
+            cfg.ngram3_buckets   = 32768;
             break;
     }
     return cfg;

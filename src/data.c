@@ -237,6 +237,7 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
 
     out_item->T = pos;
     out_item->mod = mod;
+    out_item->role = NULL;
     out_item->tokens = toks;
     out_item->target_tokens = tgts;
     out_item->vis_in = vis_in;

@@ -180,7 +180,12 @@ float *ama10_param_register(AMA10ParamList *list, int rows, int cols,
 }
 
 void ama10_param_zero_grad(AMA10ParamList *list) {
-    for (size_t i = 0; i < list->count; ++i) {
+    int n = (int)list->count;
+    int i;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(list->total_numel > 262144)
+#endif
+    for (i = 0; i < n; ++i) {
         ama10_zero_f32(list->items[i].grad, list->items[i].numel);
     }
 }
@@ -279,6 +284,107 @@ void ama10_unpack_ternary_2bit(const uint8_t *in_bytes, size_t n, float scale, f
 
 /* ---------------- Linear Forward & Backward (FP32 / QAT b1.58 / QuEST FWHT) ---------------- */
 
+#if AMA10_HAS_AVX2
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+    return _mm_cvtss_f32(sum);
+}
+
+/* 4x4 Register-Blocked AVX2+FMA GEMM micro-kernel: Y[T, out] = X[T, K] @ W[out, K]^T + b */
+static void sgemm_nt_avx2_4x4(float *y, const float *x, const float *w, const float *b,
+                              int T, int K, int N) {
+    int o;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(static) if(T * N > 8192)
+#endif
+    for (o = 0; o < (N & ~3); o += 4) {
+        const float *w0 = w + (size_t)(o + 0) * K;
+        const float *w1 = w + (size_t)(o + 1) * K;
+        const float *w2 = w + (size_t)(o + 2) * K;
+        const float *w3 = w + (size_t)(o + 3) * K;
+        float b0 = b ? b[o + 0] : 0.0f;
+        float b1 = b ? b[o + 1] : 0.0f;
+        float b2 = b ? b[o + 2] : 0.0f;
+        float b3 = b ? b[o + 3] : 0.0f;
+
+        int t = 0;
+        for (; t + 3 < T; t += 4) {
+            const float *x0 = x + (size_t)(t + 0) * K;
+            const float *x1 = x + (size_t)(t + 1) * K;
+            const float *x2 = x + (size_t)(t + 2) * K;
+            const float *x3 = x + (size_t)(t + 3) * K;
+
+            __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+            __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+            __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps(), c23 = _mm256_setzero_ps();
+            __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps(), c33 = _mm256_setzero_ps();
+
+            int k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 vx0 = _mm256_loadu_ps(x0 + k);
+                __m256 vx1 = _mm256_loadu_ps(x1 + k);
+                __m256 vx2 = _mm256_loadu_ps(x2 + k);
+                __m256 vx3 = _mm256_loadu_ps(x3 + k);
+
+                __m256 vw0 = _mm256_loadu_ps(w0 + k);
+                c00 = _mm256_fmadd_ps(vx0, vw0, c00); c10 = _mm256_fmadd_ps(vx1, vw0, c10);
+                c20 = _mm256_fmadd_ps(vx2, vw0, c20); c30 = _mm256_fmadd_ps(vx3, vw0, c30);
+
+                __m256 vw1 = _mm256_loadu_ps(w1 + k);
+                c01 = _mm256_fmadd_ps(vx0, vw1, c01); c11 = _mm256_fmadd_ps(vx1, vw1, c11);
+                c21 = _mm256_fmadd_ps(vx2, vw1, c21); c31 = _mm256_fmadd_ps(vx3, vw1, c31);
+
+                __m256 vw2 = _mm256_loadu_ps(w2 + k);
+                c02 = _mm256_fmadd_ps(vx0, vw2, c02); c12 = _mm256_fmadd_ps(vx1, vw2, c12);
+                c22 = _mm256_fmadd_ps(vx2, vw2, c22); c32 = _mm256_fmadd_ps(vx3, vw2, c32);
+
+                __m256 vw3 = _mm256_loadu_ps(w3 + k);
+                c03 = _mm256_fmadd_ps(vx0, vw3, c03); c13 = _mm256_fmadd_ps(vx1, vw3, c13);
+                c23 = _mm256_fmadd_ps(vx2, vw3, c23); c33 = _mm256_fmadd_ps(vx3, vw3, c33);
+            }
+
+            float s00 = b0 + hsum256_ps(c00), s01 = b1 + hsum256_ps(c01), s02 = b2 + hsum256_ps(c02), s03 = b3 + hsum256_ps(c03);
+            float s10 = b0 + hsum256_ps(c10), s11 = b1 + hsum256_ps(c11), s12 = b2 + hsum256_ps(c12), s13 = b3 + hsum256_ps(c13);
+            float s20 = b0 + hsum256_ps(c20), s21 = b1 + hsum256_ps(c21), s22 = b2 + hsum256_ps(c22), s23 = b3 + hsum256_ps(c23);
+            float s30 = b0 + hsum256_ps(c30), s31 = b1 + hsum256_ps(c31), s32 = b2 + hsum256_ps(c32), s33 = b3 + hsum256_ps(c33);
+            for (; k < K; ++k) {
+                s00 += x0[k]*w0[k]; s01 += x0[k]*w1[k]; s02 += x0[k]*w2[k]; s03 += x0[k]*w3[k];
+                s10 += x1[k]*w0[k]; s11 += x1[k]*w1[k]; s12 += x1[k]*w2[k]; s13 += x1[k]*w3[k];
+                s20 += x2[k]*w0[k]; s21 += x2[k]*w1[k]; s22 += x2[k]*w2[k]; s23 += x2[k]*w3[k];
+                s30 += x3[k]*w0[k]; s31 += x3[k]*w1[k]; s32 += x3[k]*w2[k]; s33 += x3[k]*w3[k];
+            }
+            float *y0 = y + (size_t)(t + 0) * N + o;
+            float *y1 = y + (size_t)(t + 1) * N + o;
+            float *y2 = y + (size_t)(t + 2) * N + o;
+            float *y3 = y + (size_t)(t + 3) * N + o;
+            y0[0] = s00; y0[1] = s01; y0[2] = s02; y0[3] = s03;
+            y1[0] = s10; y1[1] = s11; y1[2] = s12; y1[3] = s13;
+            y2[0] = s20; y2[1] = s21; y2[2] = s22; y2[3] = s23;
+            y3[0] = s30; y3[1] = s31; y3[2] = s32; y3[3] = s33;
+        }
+        for (; t < T; ++t) {
+            const float *xt = x + (size_t)t * K;
+            float *yt = y + (size_t)t * N + o;
+            yt[0] = b0 + ama10_dot_f32(xt, w0, K);
+            yt[1] = b1 + ama10_dot_f32(xt, w1, K);
+            yt[2] = b2 + ama10_dot_f32(xt, w2, K);
+            yt[3] = b3 + ama10_dot_f32(xt, w3, K);
+        }
+    }
+    for (o = (N & ~3); o < N; ++o) {
+        const float *wo = w + (size_t)o * K;
+        float bias = b ? b[o] : 0.0f;
+        for (int t = 0; t < T; ++t) {
+            y[(size_t)t * N + o] = bias + ama10_dot_f32(x + (size_t)t * K, wo, K);
+        }
+    }
+}
+#endif
+
 void ama10_linear_forward(float *y, const float *x, const float *w, const float *b,
                           int T, int in_dim, int out_dim,
                           int use_qat, int use_hadamard) {
@@ -307,16 +413,23 @@ void ama10_linear_forward(float *y, const float *x, const float *w, const float 
     }
 
     if (ama10_ocl_linear_forward(y, x_eff, w_eff, b, T, in_dim, out_dim) != 0) {
-        int o;
-#ifdef AMA10_USE_OPENMP
-        #pragma omp parallel for schedule(static) if(T * out_dim > 4096)
+#if AMA10_HAS_AVX2
+        if (T >= 4 && out_dim >= 4 && in_dim >= 8) {
+            sgemm_nt_avx2_4x4(y, x_eff, w_eff, b, T, in_dim, out_dim);
+        } else
 #endif
-        for (o = 0; o < out_dim; ++o) {
-            const float *wo = w_eff + (size_t)o * in_dim;
-            float bias = b ? b[o] : 0.0f;
-            for (int t = 0; t < T; ++t) {
-                const float *xt = x_eff + (size_t)t * in_dim;
-                y[(size_t)t * out_dim + o] = bias + ama10_dot_f32(xt, wo, in_dim);
+        {
+            int o;
+#ifdef AMA10_USE_OPENMP
+            #pragma omp parallel for schedule(static) if(T * out_dim > 4096)
+#endif
+            for (o = 0; o < out_dim; ++o) {
+                const float *wo = w_eff + (size_t)o * in_dim;
+                float bias = b ? b[o] : 0.0f;
+                for (int t = 0; t < T; ++t) {
+                    const float *xt = x_eff + (size_t)t * in_dim;
+                    y[(size_t)t * out_dim + o] = bias + ama10_dot_f32(xt, wo, in_dim);
+                }
             }
         }
     }
@@ -429,7 +542,11 @@ void ama10_linear_backward(float *dx, float *dw, float *db,
 void ama10_rmsnorm_forward(float *y, float *rstd, const float *x, const float *g,
                            int T, int D, float eps) {
     float inv_D = 1.0f / (float)D;
-    for (int t = 0; t < T; ++t) {
+    int t;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(static) if(T >= 512)
+#endif
+    for (t = 0; t < T; ++t) {
         const float *xt = x + (size_t)t * D;
         float *yt = y + (size_t)t * D;
         float ss = 0.0f;
@@ -446,6 +563,25 @@ void ama10_rmsnorm_backward(float *dx, float *dg, const float *dy,
                             const float *x, const float *g, const float *rstd,
                             int T, int D) {
     float inv_D = 1.0f / (float)D;
+    if (T >= 512 && dg == NULL) {
+        int t;
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (t = 0; t < T; ++t) {
+            const float *xt  = x  + (size_t)t * D;
+            const float *dyt = dy + (size_t)t * D;
+            float *dxt = dx ? (dx + (size_t)t * D) : NULL;
+            float s = rstd[t];
+            float dot = 0.0f;
+            for (int i = 0; i < D; ++i) dot += dyt[i] * g[i] * (xt[i] * s);
+            if (dxt) {
+                float coeff = dot * inv_D;
+                for (int i = 0; i < D; ++i) dxt[i] += s * (dyt[i] * g[i] - (xt[i] * s) * coeff);
+            }
+        }
+        return;
+    }
     for (int t = 0; t < T; ++t) {
         const float *xt  = x  + (size_t)t * D;
         const float *dyt = dy + (size_t)t * D;
@@ -471,7 +607,11 @@ void ama10_rmsnorm_backward(float *dx, float *dg, const float *dy,
 /* ---------------- Smooth L2 Normalization ---------------- */
 
 void ama10_l2norm_forward(float *y, float *inv_norm, const float *x, int T, int D, float eps) {
-    for (int t = 0; t < T; ++t) {
+    int t;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(static) if(T >= 512)
+#endif
+    for (t = 0; t < T; ++t) {
         const float *xt = x + (size_t)t * D;
         float *yt = y + (size_t)t * D;
         float ss = 0.0f;
@@ -484,7 +624,11 @@ void ama10_l2norm_forward(float *y, float *inv_norm, const float *x, int T, int 
 
 void ama10_l2norm_backward(float *dx, const float *dy, const float *y, const float *inv_norm,
                            int T, int D) {
-    for (int t = 0; t < T; ++t) {
+    int t;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(static) if(T >= 512)
+#endif
+    for (t = 0; t < T; ++t) {
         const float *yt  = y  + (size_t)t * D;
         const float *dyt = dy + (size_t)t * D;
         float *dxt = dx + (size_t)t * D;

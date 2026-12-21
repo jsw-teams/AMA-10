@@ -1,9 +1,14 @@
 #include "ama10_omni.h"
+#include "ama10_spectral.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef AMA10_USE_OPENMP
+#include <omp.h>
+#endif
 
 static float *find_grad(AMA10ParamList *params, const float *data_ptr) {
     for (size_t i = 0; i < params->count; ++i) {
@@ -34,27 +39,56 @@ static void flow_head_init(AMA10FlowHead *fh, int in_dim, int cond_dim, int hidd
     fh->use_hadamard = use_hadamard;
 
     int cat_dim = in_dim + cond_dim;
-    float std1 = 1.0f / sqrtf((float)cat_dim);
-    float std2 = 1.0f / sqrtf((float)hidden_dim);
+    float std_mu   = 1.0f / sqrtf((float)cond_dim);
+    float std_skip = 0.25f / sqrtf((float)in_dim);
+    float std1     = 1.0f / sqrtf((float)cat_dim);
+    float std2     = 0.25f / sqrtf((float)hidden_dim);
 
-    fh->w1 = ama10_param_register(params, hidden_dim, cat_dim, 1, prefix, rng, std1, 0);
-    fh->b1 = ama10_param_register(params, hidden_dim, 1,       0, prefix, rng, 0.0f, 0);
-    fh->w2 = ama10_param_register(params, in_dim, hidden_dim,  1, prefix, rng, std2, 0);
-    fh->b2 = ama10_param_register(params, in_dim, 1,           0, prefix, rng, 0.0f, 0);
+    /* Register PSC-SRRF spectral predictor matrices with AdamW (is_matrix_2d=0) so W_skip
+       converges freely to non-orthogonal causal Wiener/LPC shift filters in orthonormal DCT space! */
+    fh->w_mu   = ama10_param_register(params, in_dim, cond_dim,  0, prefix, rng, std_mu,   0);
+    fh->w_skip = ama10_param_register(params, in_dim, in_dim,    0, prefix, rng, std_skip, 0);
+    fh->b_mu   = ama10_param_register(params, in_dim, 1,         0, prefix, rng, 0.0f,     0);
+    fh->w1     = ama10_param_register(params, hidden_dim, cat_dim, 0, prefix, rng, std1, 0);
+    fh->b1     = ama10_param_register(params, hidden_dim, 1,       0, prefix, rng, 0.0f, 0);
+    fh->w2     = ama10_param_register(params, in_dim, hidden_dim,  0, prefix, rng, std2, 0);
+    fh->b2     = ama10_param_register(params, in_dim, 1,           0, prefix, rng, 0.0f, 0);
 
-    fh->dw1 = find_grad(params, fh->w1);
-    fh->db1 = find_grad(params, fh->b1);
-    fh->dw2 = find_grad(params, fh->w2);
-    fh->db2 = find_grad(params, fh->b2);
+    fh->dw_mu   = find_grad(params, fh->w_mu);
+    fh->dw_skip = find_grad(params, fh->w_skip);
+    fh->db_mu   = find_grad(params, fh->b_mu);
+    fh->dw1     = find_grad(params, fh->w1);
+    fh->db1     = find_grad(params, fh->b1);
+    fh->dw2     = find_grad(params, fh->w2);
+    fh->db2     = find_grad(params, fh->b2);
 }
 
-/* Forward + optional backward for one JiT/PITA Clean-Manifold (x1) Rectified Flow step:
-   x_tau = (1 - tau) * eps + tau * x_1
-   x1_hat = tau * x_tau + (1 - tau) * tanh(MLP([x_tau; cond + phi(tau)]))
-   Loss = mean((x1_hat - x_1)^2)
-   Exact ODE velocity: v(x_tau, tau) = (x1_hat - x_tau)/(1 - tau) = tanh(MLP(...)) - x_tau (singularity-free!) */
+#define AMA10_SRRF_SIGMA   0.08f
+#define AMA10_SRRF_MAX_RES 0.16f
+
+static inline uint32_t fnv1a_ng2(int b0, int b1, int buckets) {
+    uint32_t h = 2166136261U;
+    h = (h ^ (uint32_t)(b0 & 0x1FF)) * 16777619U;
+    h = (h ^ (uint32_t)(b1 & 0x1FF)) * 16777619U;
+    return h % (uint32_t)buckets;
+}
+
+static inline uint32_t fnv1a_ng3(int b0, int b1, int b2, int buckets) {
+    uint32_t h = 2166136261U;
+    h = (h ^ (uint32_t)(b0 & 0x1FF)) * 16777619U;
+    h = (h ^ (uint32_t)(b1 & 0x1FF)) * 16777619U;
+    h = (h ^ (uint32_t)(b2 & 0x1FF)) * 16777619U;
+    return h % (uint32_t)buckets;
+}
+
+/* Forward + exact analytical backward for AMA-10 Original Bounded SR-RF (Spectral Residual Rectified Flow):
+   Stage A: mu_hat = W_mu @ cond + b_mu  (direct Parseval-MMSE orthonormal DCT mean predictor)
+   Stage B: r_1 = y_1 - mu_hat, r_tau = (1 - tau) * (sigma * eps) + tau * r_1,
+            r_hat = MAX_RES * tanh(MLP([r_tau; cond + phi(tau)])) (strictly bounded detail residual!)
+   Loss   = mean((mu_hat - y_1)^2) + 0.5 * mean((r_hat - r_1)^2) */
 static float flow_head_step(const AMA10FlowHead *fh,
-                            const float *x_target, const float *cond,
+                            const float *y_target, const float *cond,
+                            const float *prev_spec,
                             float tau, const float *noise,
                             float loss_scale, int run_backward,
                             float *dcond_accum) {
@@ -63,15 +97,26 @@ static float flow_head_step(const AMA10FlowHead *fh,
     int H = fh->hidden_dim;
     int cat_dim = P + D;
 
+    float *mu_hat  = ama10_alloc_f32((size_t)P);
+    float *skip_mu = prev_spec ? ama10_alloc_f32((size_t)P) : NULL;
     float *cat_in  = ama10_alloc_f32((size_t)cat_dim);
     float *t_emb   = ama10_alloc_f32((size_t)D);
     float *h_pre   = ama10_alloc_f32((size_t)H);
     float *h_act   = ama10_alloc_f32((size_t)H);
-    float *raw_x1  = ama10_alloc_f32((size_t)P);
+    float *raw_r   = ama10_alloc_f32((size_t)P);
 
+    /* Stage A: Causal Predictive Spectral Mean mu_hat = W_mu @ cond + W_skip @ prev_spec + b_mu */
+    ama10_linear_forward(mu_hat, cond, fh->w_mu, fh->b_mu, 1, D, P, 0, 0);
+    if (prev_spec) {
+        ama10_linear_forward(skip_mu, prev_spec, fh->w_skip, NULL, 1, P, P, 0, 0);
+        for (int i = 0; i < P; ++i) mu_hat[i] += skip_mu[i];
+    }
+
+    /* Stage B: Variance-matched bounded residual flow input */
     flow_time_embedding(tau, t_emb, D);
     for (int i = 0; i < P; ++i) {
-        cat_in[i] = (1.0f - tau) * noise[i] + tau * x_target[i];
+        float r1 = y_target[i] - mu_hat[i];
+        cat_in[i] = (1.0f - tau) * (AMA10_SRRF_SIGMA * noise[i]) + tau * r1;
     }
     for (int d = 0; d < D; ++d) {
         cat_in[P + d] = cond[d] + t_emb[d];
@@ -79,18 +124,22 @@ static float flow_head_step(const AMA10FlowHead *fh,
 
     ama10_linear_forward(h_pre, cat_in, fh->w1, fh->b1, 1, cat_dim, H, 0, 0);
     for (int i = 0; i < H; ++i) h_act[i] = ama10_silu(h_pre[i]);
-    ama10_linear_forward(raw_x1, h_act, fh->w2, fh->b2, 1, H, P, 0, 0);
+    ama10_linear_forward(raw_r, h_act, fh->w2, fh->b2, 1, H, P, 0, 0);
 
     float inv_P = 1.0f / (float)P;
-    float mse = 0.0f;
-    float *draw_x1 = ama10_alloc_f32((size_t)P);
+    float mse_mu = 0.0f, mse_res = 0.0f;
+    float *dmu_hat = ama10_alloc_f32((size_t)P);
+    float *draw_r  = ama10_alloc_f32((size_t)P);
     for (int i = 0; i < P; ++i) {
-        /* Direct JiT/PITA clean-manifold prediction x1_hat = tanh(raw_x1)
-           (strong gradient across all tau in [0, 1], bounded to [-1, 1]) */
-        float x1_hat = tanhf(raw_x1[i]);
-        float diff = x1_hat - x_target[i];
-        mse += diff * diff * inv_P;
-        draw_x1[i] = (2.0f * diff * inv_P * (1.0f - x1_hat * x1_hat)) * loss_scale;
+        float th     = tanhf(raw_r[i]);
+        float r_hat  = AMA10_SRRF_MAX_RES * th;
+        float diff_mu = mu_hat[i] - y_target[i];
+        float diff_r  = r_hat + mu_hat[i] - y_target[i]; /* r_hat - (y_target - mu_hat) */
+        mse_mu  += diff_mu * diff_mu * inv_P;
+        mse_res += diff_r  * diff_r  * inv_P;
+        float dr_hat = (diff_r * inv_P) * loss_scale;
+        draw_r[i]  = dr_hat * AMA10_SRRF_MAX_RES * (1.0f - th * th);
+        dmu_hat[i] = (2.0f * diff_mu * inv_P + diff_r * inv_P) * loss_scale;
     }
 
     if (run_backward) {
@@ -98,29 +147,39 @@ static float flow_head_step(const AMA10FlowHead *fh,
         float *dh_pre  = ama10_alloc_f32((size_t)H);
         float *dcat_in = ama10_alloc_f32((size_t)cat_dim);
 
-        ama10_linear_backward(dh_act, fh->dw2, fh->db2, draw_x1, h_act, fh->w2, 1, H, P, 0, 0);
+        ama10_linear_backward(dh_act, fh->dw2, fh->db2, draw_r, h_act, fh->w2, 1, H, P, 0, 0);
         for (int i = 0; i < H; ++i) dh_pre[i] = dh_act[i] * ama10_silu_grad(h_pre[i]);
         ama10_linear_backward(dcat_in, fh->dw1, fh->db1, dh_pre, cat_in, fh->w1, 1, cat_dim, H, 0, 0);
 
+        /* Exact gradient through r_tau = (1-tau)*sigma*noise + tau*(y_target - mu_hat) */
+        for (int i = 0; i < P; ++i) dmu_hat[i] -= tau * dcat_in[i];
         for (int d = 0; d < D; ++d) dcond_accum[d] += dcat_in[P + d];
+
+        ama10_linear_backward(dcond_accum, fh->dw_mu, fh->db_mu, dmu_hat, cond, fh->w_mu, 1, D, P, 0, 0);
+        if (prev_spec) {
+            ama10_linear_backward(NULL, fh->dw_skip, NULL, dmu_hat, prev_spec, fh->w_skip, 1, P, P, 0, 0);
+        }
 
         free(dh_act);
         free(dh_pre);
         free(dcat_in);
     }
 
+    free(mu_hat);
+    free(skip_mu);
     free(cat_in);
     free(t_emb);
     free(h_pre);
     free(h_act);
-    free(raw_x1);
-    free(draw_x1);
-    return mse;
+    free(raw_r);
+    free(dmu_hat);
+    free(draw_r);
+    return mse_mu + 0.5f * mse_res;
 }
 
-/* Clean-manifold x1 prediction & singularity-free velocity v = tanh(raw_x1) - x_tau */
-static void flow_head_predict_x1(const AMA10FlowHead *fh, const float *x_tau,
-                                 float tau, const float *cond, float *x1_out) {
+/* Predict bounded residual r1_hat in orthonormal DCT space */
+static void flow_head_predict_r1(const AMA10FlowHead *fh, const float *r_tau,
+                                 float tau, const float *cond, float *r1_out) {
     int P = fh->in_dim, D = fh->cond_dim, H = fh->hidden_dim;
     int cat_dim = P + D;
     float *cat_in = ama10_alloc_f32((size_t)cat_dim);
@@ -128,13 +187,13 @@ static void flow_head_predict_x1(const AMA10FlowHead *fh, const float *x_tau,
     float *h_pre  = ama10_alloc_f32((size_t)H);
 
     flow_time_embedding(tau, t_emb, D);
-    memcpy(cat_in, x_tau, (size_t)P * sizeof(float));
+    memcpy(cat_in, r_tau, (size_t)P * sizeof(float));
     for (int d = 0; d < D; ++d) cat_in[P + d] = cond[d] + t_emb[d];
 
     ama10_linear_forward(h_pre, cat_in, fh->w1, fh->b1, 1, cat_dim, H, 0, 0);
     for (int i = 0; i < H; ++i) h_pre[i] = ama10_silu(h_pre[i]);
-    ama10_linear_forward(x1_out, h_pre, fh->w2, fh->b2, 1, H, P, 0, 0);
-    for (int i = 0; i < P; ++i) x1_out[i] = tanhf(x1_out[i]);
+    ama10_linear_forward(r1_out, h_pre, fh->w2, fh->b2, 1, H, P, 0, 0);
+    for (int i = 0; i < P; ++i) r1_out[i] = AMA10_SRRF_MAX_RES * tanhf(r1_out[i]);
 
     free(cat_in);
     free(t_emb);
@@ -142,46 +201,51 @@ static void flow_head_predict_x1(const AMA10FlowHead *fh, const float *x_tau,
 }
 
 void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
-                       float *out_sample, int steps, AMA10Rng *rng) {
+                       const float *prev_spec, float *out_sample,
+                       int steps, AMA10Rng *rng) {
     if (steps < 1) steps = 4;
     int P = head->in_dim;
-    float *x   = ama10_alloc_f32((size_t)P);
-    float *x1a = ama10_alloc_f32((size_t)P);
-    float *x1b = ama10_alloc_f32((size_t)P);
-    float *xp  = ama10_alloc_f32((size_t)P);
+    int D = head->cond_dim;
+    float *mu   = ama10_alloc_f32((size_t)P);
+    float *skip = prev_spec ? ama10_alloc_f32((size_t)P) : NULL;
+    float *r    = ama10_alloc_f32((size_t)P);
+    float *r1a  = ama10_alloc_f32((size_t)P);
+    float *r1b  = ama10_alloc_f32((size_t)P);
+    float *rp   = ama10_alloc_f32((size_t)P);
 
-    for (int i = 0; i < P; ++i) x[i] = ama10_rng_normal(rng);
+    /* Stage A: Causal Predictive Spectral Mean mu_hat = W_mu @ cond + W_skip @ prev_spec + b_mu */
+    ama10_linear_forward(mu, cond, head->w_mu, head->b_mu, 1, D, P, 0, 0);
+    if (prev_spec) {
+        ama10_linear_forward(skip, prev_spec, head->w_skip, NULL, 1, P, P, 0, 0);
+        for (int i = 0; i < P; ++i) mu[i] += skip[i];
+    }
 
-    /* Singularity-free Heun 2nd-order JiT/PITA Rectified Flow ODE integration */
+    /* Stage B: Singularity-free bounded Heun residual relaxation (zero 1/(1-t) explosion!) */
+    for (int i = 0; i < P; ++i) r[i] = AMA10_SRRF_SIGMA * ama10_rng_normal(rng);
+
     float dt = 1.0f / (float)steps;
     for (int s = 0; s < steps; ++s) {
         float t0 = (float)s * dt;
         float t1 = (float)(s + 1) * dt;
-        float denom0 = (1.0f - t0) > 0.15f ? (1.0f - t0) : 0.15f;
-        float denom1 = (1.0f - t1) > 0.15f ? (1.0f - t1) : 0.15f;
-        flow_head_predict_x1(head, x, t0, cond, x1a);
-        for (int i = 0; i < P; ++i) {
-            float v1 = (x1a[i] - x[i]) / denom0;
-            xp[i] = x[i] + dt * v1;
-        }
+        flow_head_predict_r1(head, r, t0, cond, r1a);
+        for (int i = 0; i < P; ++i) rp[i] = r[i] + dt * (r1a[i] - r[i]);
         if (s < steps - 1) {
-            flow_head_predict_x1(head, xp, t1, cond, x1b);
+            flow_head_predict_r1(head, rp, t1, cond, r1b);
             for (int i = 0; i < P; ++i) {
-                float v1 = (x1a[i] - x[i]) / denom0;
-                float v2 = (x1b[i] - xp[i]) / denom1;
-                x[i] += 0.5f * dt * (v1 + v2);
+                r[i] += 0.5f * dt * ((r1a[i] - r[i]) + (r1b[i] - rp[i]));
             }
         } else {
-            /* Final step snaps directly onto clean predicted manifold */
-            memcpy(x, x1a, (size_t)P * sizeof(float));
+            memcpy(r, r1a, (size_t)P * sizeof(float));
         }
     }
 
-    memcpy(out_sample, x, (size_t)P * sizeof(float));
-    free(x);
-    free(x1a);
-    free(x1b);
-    free(xp);
+    for (int i = 0; i < P; ++i) out_sample[i] = mu[i] + r[i];
+    free(mu);
+    free(skip);
+    free(r);
+    free(r1a);
+    free(r1b);
+    free(rp);
 }
 
 /* ---------------- AMA10Model Lifecycle ---------------- */
@@ -199,7 +263,16 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     float std_d = 1.0f / sqrtf((float)D);
 
     m->embed_byte = ama10_param_register(&m->params, V, D,  0, "omni.embed_byte", &m->rng, 0.05f, 0);
+    if (cfg->ngram2_buckets > 0) {
+        m->embed_ng2  = ama10_param_register(&m->params, cfg->ngram2_buckets, D, 0, "omni.embed_ng2", &m->rng, 0.02f, 0);
+        m->dembed_ng2 = find_grad(&m->params, m->embed_ng2);
+    }
+    if (cfg->ngram3_buckets > 0) {
+        m->embed_ng3  = ama10_param_register(&m->params, cfg->ngram3_buckets, D, 0, "omni.embed_ng3", &m->rng, 0.02f, 0);
+        m->dembed_ng3 = find_grad(&m->params, m->embed_ng3);
+    }
     m->embed_mod  = ama10_param_register(&m->params, 3, D,  0, "omni.embed_mod",  &m->rng, 0.02f, 0);
+    m->embed_role = ama10_param_register(&m->params, 4, D,  0, "omni.embed_role", &m->rng, 0.02f, 0);
     m->w_vis_in   = ama10_param_register(&m->params, D, Pv, 1, "omni.w_vis_in",   &m->rng, 1.0f / sqrtf((float)Pv), 0);
     m->b_vis_in   = ama10_param_register(&m->params, D, 1,  0, "omni.b_vis_in",   &m->rng, 0.0f, 0);
     m->w_aud_in   = ama10_param_register(&m->params, D, Pa, 1, "omni.w_aud_in",   &m->rng, 1.0f / sqrtf((float)Pa), 0);
@@ -207,6 +280,7 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
 
     m->dembed_byte = find_grad(&m->params, m->embed_byte);
     m->dembed_mod  = find_grad(&m->params, m->embed_mod);
+    m->dembed_role = find_grad(&m->params, m->embed_role);
     m->dw_vis_in   = find_grad(&m->params, m->w_vis_in);
     m->db_vis_in   = find_grad(&m->params, m->b_vis_in);
     m->dw_aud_in   = find_grad(&m->params, m->w_aud_in);
@@ -215,8 +289,10 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     ama10_chunker_init(&m->chunker, cfg, &m->params, &m->rng);
     ama10_core_init(&m->core, cfg, &m->params, &m->rng);
 
-    m->w_lm  = ama10_param_register(&m->params, V, D, 1, "omni.w_lm", &m->rng, std_d, 0);
-    m->dw_lm = find_grad(&m->params, m->w_lm);
+    m->w_lm    = ama10_param_register(&m->params, V, D, 1, "omni.w_lm",   &m->rng, std_d, 0);
+    m->w_jepa  = ama10_param_register(&m->params, D, D, 1, "omni.w_jepa", &m->rng, std_d, 0);
+    m->dw_lm   = find_grad(&m->params, m->w_lm);
+    m->dw_jepa = find_grad(&m->params, m->w_jepa);
 
     flow_head_init(&m->vis_flow, Pv, D, cfg->flow_hidden_dim,
                    cfg->use_qat_ternary, cfg->use_hadamard_quest,
@@ -225,8 +301,8 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
                    cfg->use_qat_ternary, cfg->use_hadamard_quest,
                    "omni.aud_flow", &m->params, &m->rng);
 
-    /* Allocate caches supporting up to max(recurrent_steps, 8) loops */
-    int max_R = cfg->recurrent_steps > 8 ? cfg->recurrent_steps : 8;
+    /* Allocate caches sized tightly to active recurrent depth (keeps Medium/Val50M memory lean) */
+    int max_R = cfg->recurrent_steps > 4 ? cfg->recurrent_steps : 4;
     ama10_chunk_cache_alloc(&m->chunk_cache, cfg->max_seq_len, D);
     ama10_core_cache_alloc(&m->core_cache, &m->core, cfg->max_seq_len, max_R);
 
@@ -263,12 +339,16 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
     ama10_model_init(worker, &master->cfg);
     /* Rebind every weight pointer to master's live weights (zero weight copy, shared read-only) */
     worker->embed_byte = rebind_data(&master->params, &worker->params, worker->embed_byte);
+    if (worker->embed_ng2) worker->embed_ng2 = rebind_data(&master->params, &worker->params, worker->embed_ng2);
+    if (worker->embed_ng3) worker->embed_ng3 = rebind_data(&master->params, &worker->params, worker->embed_ng3);
     worker->embed_mod  = rebind_data(&master->params, &worker->params, worker->embed_mod);
+    worker->embed_role = rebind_data(&master->params, &worker->params, worker->embed_role);
     worker->w_vis_in   = rebind_data(&master->params, &worker->params, worker->w_vis_in);
     worker->b_vis_in   = rebind_data(&master->params, &worker->params, worker->b_vis_in);
     worker->w_aud_in   = rebind_data(&master->params, &worker->params, worker->w_aud_in);
     worker->b_aud_in   = rebind_data(&master->params, &worker->params, worker->b_aud_in);
     worker->w_lm       = rebind_data(&master->params, &worker->params, worker->w_lm);
+    worker->w_jepa     = rebind_data(&master->params, &worker->params, worker->w_jepa);
 
     worker->chunker.w_lconv = rebind_data(&master->params, &worker->params, worker->chunker.w_lconv);
     worker->chunker.b_lconv = rebind_data(&master->params, &worker->params, worker->chunker.b_lconv);
@@ -282,8 +362,9 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
         worker->chunker.gamma_s  = rebind_data(&master->params, &worker->params, worker->chunker.gamma_s);
         worker->chunker.gamma_c  = rebind_data(&master->params, &worker->params, worker->chunker.gamma_c);
         worker->chunker.beta_mod = rebind_data(&master->params, &worker->params, worker->chunker.beta_mod);
-        worker->chunker.w_sgate  = rebind_data(&master->params, &worker->params, worker->chunker.w_sgate);
-        worker->chunker.b_sgate  = rebind_data(&master->params, &worker->params, worker->chunker.b_sgate);
+        worker->chunker.w_sgate    = rebind_data(&master->params, &worker->params, worker->chunker.w_sgate);
+        worker->chunker.b_sgate    = rebind_data(&master->params, &worker->params, worker->chunker.b_sgate);
+        worker->chunker.alpha_pool = rebind_data(&master->params, &worker->params, worker->chunker.alpha_pool);
     }
 
     worker->core.g_prelude = rebind_data(&master->params, &worker->params, worker->core.g_prelude);
@@ -316,15 +397,21 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
         ly->w_down  = rebind_data(&master->params, &worker->params, ly->w_down);
     }
 
-    worker->vis_flow.w1 = rebind_data(&master->params, &worker->params, worker->vis_flow.w1);
-    worker->vis_flow.b1 = rebind_data(&master->params, &worker->params, worker->vis_flow.b1);
-    worker->vis_flow.w2 = rebind_data(&master->params, &worker->params, worker->vis_flow.w2);
-    worker->vis_flow.b2 = rebind_data(&master->params, &worker->params, worker->vis_flow.b2);
+    worker->vis_flow.w_mu   = rebind_data(&master->params, &worker->params, worker->vis_flow.w_mu);
+    worker->vis_flow.w_skip = rebind_data(&master->params, &worker->params, worker->vis_flow.w_skip);
+    worker->vis_flow.b_mu   = rebind_data(&master->params, &worker->params, worker->vis_flow.b_mu);
+    worker->vis_flow.w1     = rebind_data(&master->params, &worker->params, worker->vis_flow.w1);
+    worker->vis_flow.b1     = rebind_data(&master->params, &worker->params, worker->vis_flow.b1);
+    worker->vis_flow.w2     = rebind_data(&master->params, &worker->params, worker->vis_flow.w2);
+    worker->vis_flow.b2     = rebind_data(&master->params, &worker->params, worker->vis_flow.b2);
 
-    worker->aud_flow.w1 = rebind_data(&master->params, &worker->params, worker->aud_flow.w1);
-    worker->aud_flow.b1 = rebind_data(&master->params, &worker->params, worker->aud_flow.b1);
-    worker->aud_flow.w2 = rebind_data(&master->params, &worker->params, worker->aud_flow.w2);
-    worker->aud_flow.b2 = rebind_data(&master->params, &worker->params, worker->aud_flow.b2);
+    worker->aud_flow.w_mu   = rebind_data(&master->params, &worker->params, worker->aud_flow.w_mu);
+    worker->aud_flow.w_skip = rebind_data(&master->params, &worker->params, worker->aud_flow.w_skip);
+    worker->aud_flow.b_mu   = rebind_data(&master->params, &worker->params, worker->aud_flow.b_mu);
+    worker->aud_flow.w1     = rebind_data(&master->params, &worker->params, worker->aud_flow.w1);
+    worker->aud_flow.b1     = rebind_data(&master->params, &worker->params, worker->aud_flow.b1);
+    worker->aud_flow.w2     = rebind_data(&master->params, &worker->params, worker->aud_flow.w2);
+    worker->aud_flow.b2     = rebind_data(&master->params, &worker->params, worker->aud_flow.b2);
 }
 
 void ama10_worker_free(AMA10Model *worker) {
@@ -332,14 +419,20 @@ void ama10_worker_free(AMA10Model *worker) {
 }
 
 void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_workers, float scale) {
-    ama10_param_zero_grad(&master->params);
-    for (int w = 0; w < n_workers; ++w) {
-        for (size_t i = 0; i < master->params.count; ++i) {
-            float *dst = master->params.items[i].grad;
+    int n_params = (int)master->params.count;
+    int i;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic) if(master->params.total_numel > 65536)
+#endif
+    for (i = 0; i < n_params; ++i) {
+        float *dst = master->params.items[i].grad;
+        size_t n = master->params.items[i].numel;
+        ama10_zero_f32(dst, n);
+        for (int w = 0; w < n_workers; ++w) {
             const float *src = workers[w].params.items[i].grad;
-            size_t n = master->params.items[i].numel;
-            for (size_t j = 0; j < n; ++j) dst[j] += src[j] * scale;
+            for (size_t j = 0; j < n; ++j) dst[j] += src[j];
         }
+        for (size_t j = 0; j < n; ++j) dst[j] *= scale;
     }
 }
 
@@ -398,23 +491,47 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
     if (T <= 0 || T > m->cfg.max_seq_len) return rep;
     if (recurrent_steps <= 0) recurrent_steps = m->cfg.recurrent_steps;
 
-    /* 1. Unified Omni-Stream Input Encoding */
+    /* 1. Unified Omni-Stream Input Encoding (with Orthonormal 2D/1D DCT Spectral Transform)
+          + Non-Spoofable Out-of-Band Role Channel */
+    int vside = (int)(sqrtf((float)(Pv / 3)) + 0.5f);
+    int use_vdct = (vside * vside * 3 == Pv) ? 1 : 0;
+    float *vis_spec_in = ama10_alloc_f32((size_t)T * (size_t)Pv);
+    float *aud_spec_in = ama10_alloc_f32((size_t)T * (size_t)Pa);
+
     for (int t = 0; t < T; ++t) {
-        int mod = item->mod ? item->mod[t] : AMA10_MOD_TEXT;
+        int mod  = item->mod  ? (item->mod[t]  % 3) : AMA10_MOD_TEXT;
+        int role = item->role ? (item->role[t] % 4) : AMA10_ROLE_RAW;
         float *xt = m->x_in_buf + (size_t)t * D;
         if (mod == AMA10_MOD_VISION && item->vis_in) {
-            ama10_linear_forward(xt, item->vis_in + (size_t)t * Pv,
-                                 m->w_vis_in, m->b_vis_in, 1, Pv, D, 0, 0);
+            float *vs = vis_spec_in + (size_t)t * Pv;
+            if (use_vdct) ama10_vision_patch_to_dct(item->vis_in + (size_t)t * Pv, vs, vside);
+            else memcpy(vs, item->vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+            ama10_linear_forward(xt, vs, m->w_vis_in, m->b_vis_in, 1, Pv, D, 0, 0);
         } else if (mod == AMA10_MOD_AUDIO && item->aud_in) {
-            ama10_linear_forward(xt, item->aud_in + (size_t)t * Pa,
-                                 m->w_aud_in, m->b_aud_in, 1, Pa, D, 0, 0);
+            float *as = aud_spec_in + (size_t)t * Pa;
+            ama10_dct1d_ortho(item->aud_in + (size_t)t * Pa, as, Pa);
+            ama10_linear_forward(xt, as, m->w_aud_in, m->b_aud_in, 1, Pa, D, 0, 0);
         } else {
             int tok = item->tokens ? item->tokens[t] : AMA10_TOK_BOS;
             if (tok < 0 || tok >= V) tok = 0;
             memcpy(xt, m->embed_byte + (size_t)tok * D, (size_t)D * sizeof(float));
+            /* Zero-Tokenizer Rolling Multi-Byte Hash Embeddings (instant CJK/subword semantics!) */
+            if (m->embed_ng2 && t >= 1 && (!item->mod || item->mod[t - 1] == AMA10_MOD_TEXT)) {
+                int p1 = item->tokens ? item->tokens[t - 1] : AMA10_TOK_BOS;
+                uint32_t h2 = fnv1a_ng2(p1, tok, m->cfg.ngram2_buckets);
+                const float *e2 = m->embed_ng2 + (size_t)h2 * D;
+                for (int d = 0; d < D; ++d) xt[d] += 0.5f * e2[d];
+                if (m->embed_ng3 && t >= 2 && (!item->mod || item->mod[t - 2] == AMA10_MOD_TEXT)) {
+                    int p2 = item->tokens ? item->tokens[t - 2] : AMA10_TOK_BOS;
+                    uint32_t h3 = fnv1a_ng3(p2, p1, tok, m->cfg.ngram3_buckets);
+                    const float *e3 = m->embed_ng3 + (size_t)h3 * D;
+                    for (int d = 0; d < D; ++d) xt[d] += 0.5f * e3[d];
+                }
+            }
         }
-        const float *me = m->embed_mod + (size_t)(mod % 3) * D;
-        for (int d = 0; d < D; ++d) xt[d] += me[d];
+        const float *me = m->embed_mod  + (size_t)mod  * D;
+        const float *re = m->embed_role + (size_t)role * D;
+        for (int d = 0; d < D; ++d) xt[d] += me[d] + re[d];
     }
 
     /* 2. Dynamic Chunking (T -> M) */
@@ -461,46 +578,84 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
 
     if (n_vis > 0) {
         float *noise = ama10_alloc_f32((size_t)Pv);
+        float *vt_spec = ama10_alloc_f32((size_t)Pv);
         float inv_nv = 1.0f / (float)n_vis;
         float sum_v = 0.0f;
         for (int t = 0; t < T; ++t) {
             if (!(item->vis_has_target && item->vis_has_target[t])) continue;
-            float tau = 0.05f + 0.90f * ama10_rng_uniform(frng);
+            float tau = 0.85f * ama10_rng_uniform(frng);
             for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(frng);
-            sum_v += flow_head_step(&m->vis_flow,
-                                    item->vis_target + (size_t)t * Pv,
+            if (use_vdct) ama10_vision_patch_to_dct(item->vis_target + (size_t)t * Pv, vt_spec, vside);
+            else memcpy(vt_spec, item->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+            const float *prev_vs = (item->mod && item->mod[t] == AMA10_MOD_VISION && item->vis_in)
+                                 ? (vis_spec_in + (size_t)t * Pv) : NULL;
+            sum_v += flow_head_step(&m->vis_flow, vt_spec,
                                     m->o_out_buf + (size_t)t * D,
+                                    prev_vs,
                                     tau, noise, inv_nv, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
         rep.vision_flow_loss = sum_v * inv_nv;
         free(noise);
+        free(vt_spec);
     }
 
     if (n_aud > 0) {
         float *noise = ama10_alloc_f32((size_t)Pa);
+        float *at_spec = ama10_alloc_f32((size_t)Pa);
         float inv_na = 1.0f / (float)n_aud;
         float sum_a = 0.0f;
         for (int t = 0; t < T; ++t) {
             if (!(item->aud_has_target && item->aud_has_target[t])) continue;
-            float tau = 0.05f + 0.90f * ama10_rng_uniform(frng);
+            float tau = 0.85f * ama10_rng_uniform(frng);
             for (int i = 0; i < Pa; ++i) noise[i] = ama10_rng_normal(frng);
-            sum_a += flow_head_step(&m->aud_flow,
-                                    item->aud_target + (size_t)t * Pa,
+            ama10_dct1d_ortho(item->aud_target + (size_t)t * Pa, at_spec, Pa);
+            const float *prev_as = (item->mod && item->mod[t] == AMA10_MOD_AUDIO && item->aud_in)
+                                 ? (aud_spec_in + (size_t)t * Pa) : NULL;
+            sum_a += flow_head_step(&m->aud_flow, at_spec,
                                     m->o_out_buf + (size_t)t * D,
+                                    prev_as,
                                     tau, noise, inv_na, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
         rep.audio_flow_loss = sum_a * inv_na;
         free(noise);
+        free(at_spec);
+    }
+
+    /* 5C. Self-Supervised Label-Free Latent Chunk JEPA (predicts next chunk concept in latent space) */
+    float *jepa_pred_raw = NULL, *jepa_pred_n = NULL, *jepa_pred_inv = NULL;
+    float *jepa_tgt_n = NULL;
+    int jepa_pairs = (M > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (M - 1) : 0;
+    if (jepa_pairs > 0) {
+        jepa_pred_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+        jepa_pred_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+        jepa_pred_inv = ama10_alloc_f32((size_t)jepa_pairs);
+        jepa_tgt_n    = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+
+        ama10_linear_forward(jepa_pred_raw, m->z_core_out, m->w_jepa, NULL, jepa_pairs, D, D, 0, 0);
+        ama10_l2norm_forward(jepa_pred_n, jepa_pred_inv, jepa_pred_raw, jepa_pairs, D, 1e-6f);
+        /* Stop-gradient normalized target chunk latents z_chunk[1..M-1] */
+        ama10_l2norm_forward(jepa_tgt_n, NULL, m->chunk_cache.z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
+
+        double jsum = 0.0;
+        for (int p = 0; p < jepa_pairs; ++p) {
+            const float *pr = jepa_pred_n + (size_t)p * D;
+            const float *tg = jepa_tgt_n  + (size_t)p * D;
+            float cos_v = 0.0f;
+            for (int d = 0; d < D; ++d) cos_v += pr[d] * tg[d];
+            jsum += (double)(1.0f - cos_v);
+        }
+        rep.jepa_loss = (float)(jsum / (double)jepa_pairs);
     }
 
     rep.total_loss = rep.text_ce_loss
                    + rep.vision_flow_loss
                    + rep.audio_flow_loss
+                   + m->cfg.jepa_loss_weight * rep.jepa_loss
                    + m->cfg.ratio_loss_weight * rep.chunk_ratio_loss;
 
-    /* 6. Full Analytical Backward Pass (Dechunk -> Recurrent Core -> Chunker -> Encoders) */
+    /* 6. Full Analytical Backward Pass (Dechunk + JEPA -> Recurrent Core -> Chunker -> Encoders) */
     if (run_backward) {
         float *dz_core_out = ama10_alloc_f32((size_t)M * (size_t)D);
         float *dz_core_in  = ama10_alloc_f32((size_t)M * (size_t)D);
@@ -512,30 +667,59 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
                                       do_out, dz_core_out, de_local, ddelta, dp_accum);
 
+        if (jepa_pairs > 0) {
+            float *dj_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            float *dj_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            float jscale  = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
+            for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dj_n[i] = jscale * jepa_tgt_n[i];
+            ama10_l2norm_backward(dj_raw, dj_n, jepa_pred_n, jepa_pred_inv, jepa_pairs, D);
+            ama10_linear_backward(dz_core_out, m->dw_jepa, NULL, dj_raw, m->z_core_out, m->w_jepa,
+                                  jepa_pairs, D, D, 0, 0);
+            free(dj_n);
+            free(dj_raw);
+        }
+
         ama10_core_backward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                             dz_core_out, dz_core_in);
 
         ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_in_buf,
                                       dz_core_in, de_local, ddelta, dp_accum, dx_in);
 
-        /* Input encoder backward */
+        /* Input encoder + Role channel backward */
         for (int t = 0; t < T; ++t) {
-            int mod = item->mod ? item->mod[t] : AMA10_MOD_TEXT;
+            int mod  = item->mod  ? (item->mod[t]  % 3) : AMA10_MOD_TEXT;
+            int role = item->role ? (item->role[t] % 4) : AMA10_ROLE_RAW;
             const float *dxt = dx_in + (size_t)t * D;
-            float *dme = m->dembed_mod + (size_t)(mod % 3) * D;
-            for (int d = 0; d < D; ++d) dme[d] += dxt[d];
+            float *dme = m->dembed_mod  + (size_t)mod  * D;
+            float *dre = m->dembed_role + (size_t)role * D;
+            for (int d = 0; d < D; ++d) {
+                dme[d] += dxt[d];
+                dre[d] += dxt[d];
+            }
 
             if (mod == AMA10_MOD_VISION && item->vis_in) {
                 ama10_linear_backward(NULL, m->dw_vis_in, m->db_vis_in, dxt,
-                                      item->vis_in + (size_t)t * Pv, m->w_vis_in, 1, Pv, D, 0, 0);
+                                      vis_spec_in + (size_t)t * Pv, m->w_vis_in, 1, Pv, D, 0, 0);
             } else if (mod == AMA10_MOD_AUDIO && item->aud_in) {
                 ama10_linear_backward(NULL, m->dw_aud_in, m->db_aud_in, dxt,
-                                      item->aud_in + (size_t)t * Pa, m->w_aud_in, 1, Pa, D, 0, 0);
+                                      aud_spec_in + (size_t)t * Pa, m->w_aud_in, 1, Pa, D, 0, 0);
             } else {
                 int tok = item->tokens ? item->tokens[t] : AMA10_TOK_BOS;
                 if (tok < 0 || tok >= V) tok = 0;
                 float *deb = m->dembed_byte + (size_t)tok * D;
                 for (int d = 0; d < D; ++d) deb[d] += dxt[d];
+                if (m->dembed_ng2 && t >= 1 && (!item->mod || item->mod[t - 1] == AMA10_MOD_TEXT)) {
+                    int p1 = item->tokens ? item->tokens[t - 1] : AMA10_TOK_BOS;
+                    uint32_t h2 = fnv1a_ng2(p1, tok, m->cfg.ngram2_buckets);
+                    float *de2 = m->dembed_ng2 + (size_t)h2 * D;
+                    for (int d = 0; d < D; ++d) de2[d] += 0.5f * dxt[d];
+                    if (m->dembed_ng3 && t >= 2 && (!item->mod || item->mod[t - 2] == AMA10_MOD_TEXT)) {
+                        int p2 = item->tokens ? item->tokens[t - 2] : AMA10_TOK_BOS;
+                        uint32_t h3 = fnv1a_ng3(p2, p1, tok, m->cfg.ngram3_buckets);
+                        float *de3 = m->dembed_ng3 + (size_t)h3 * D;
+                        for (int d = 0; d < D; ++d) de3[d] += 0.5f * dxt[d];
+                    }
+                }
             }
         }
 
@@ -547,9 +731,456 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         free(dx_in);
     }
 
+    free(vis_spec_in);
+    free(aud_spec_in);
+    free(jepa_pred_raw);
+    free(jepa_pred_n);
+    free(jepa_pred_inv);
+    free(jepa_tgt_n);
     free(do_out);
     free(dlogits);
     return rep;
+}
+
+/* ---------------- Ragged-Batched RTX 4050 GPU Mini-Batch Execution ---------------- */
+
+void ama10_batch_workspace_init(AMA10BatchWorkspace *ws, const AMA10Model *m, int max_B) {
+    memset(ws, 0, sizeof(*ws));
+    if (max_B < 1) max_B = 1;
+    ws->max_B = max_B;
+    ws->max_T = m->cfg.max_seq_len;
+
+    int max_R = m->cfg.recurrent_steps > 1 ? m->cfg.recurrent_steps : 2;
+    int D  = m->cfg.d_model;
+    int V  = m->cfg.vocab_size;
+    int Pv = m->cfg.vision_patch_dim;
+    int Pa = m->cfg.audio_frame_dim;
+    size_t BT = (size_t)max_B * (size_t)ws->max_T;
+
+    ama10_core_cache_alloc_batched(&ws->core_cache, &m->core, max_B, ws->max_T, max_R);
+    ws->chunk_caches = (AMA10ChunkCache *)calloc((size_t)max_B, sizeof(AMA10ChunkCache));
+    for (int b = 0; b < max_B; ++b) {
+        ama10_chunk_cache_alloc(&ws->chunk_caches[b], ws->max_T, D);
+    }
+
+    ws->x_in_cat     = ama10_alloc_f32(BT * (size_t)D);
+    ws->vis_spec_cat = ama10_alloc_f32(BT * (size_t)Pv);
+    ws->aud_spec_cat = ama10_alloc_f32(BT * (size_t)Pa);
+    ws->z_chunk_cat  = ama10_alloc_f32(BT * (size_t)D);
+    ws->z_core_cat   = ama10_alloc_f32(BT * (size_t)D);
+    ws->o_out_cat    = ama10_alloc_f32(BT * (size_t)D);
+    ws->logits_cat   = ama10_alloc_f32(BT * (size_t)V);
+}
+
+void ama10_batch_workspace_free(AMA10BatchWorkspace *ws) {
+    ama10_core_cache_free(&ws->core_cache);
+    if (ws->chunk_caches) {
+        for (int b = 0; b < ws->max_B; ++b) ama10_chunk_cache_free(&ws->chunk_caches[b]);
+        free(ws->chunk_caches);
+    }
+    free(ws->x_in_cat);
+    free(ws->vis_spec_cat);
+    free(ws->aud_spec_cat);
+    free(ws->z_chunk_cat);
+    free(ws->z_core_cat);
+    free(ws->o_out_cat);
+    free(ws->logits_cat);
+    memset(ws, 0, sizeof(*ws));
+}
+
+AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
+                                                   AMA10BatchWorkspace *ws,
+                                                   AMA10Model *workers, int n_workers,
+                                                   const AMA10BatchItem *items, int B,
+                                                   int recurrent_steps, int run_backward,
+                                                   const uint64_t *flow_seeds,
+                                                   int *out_vis_cnt, int *out_aud_cnt,
+                                                   int *out_sum_T, int *out_sum_M) {
+    AMA10LossReport avg;
+    memset(&avg, 0, sizeof(avg));
+    if (B <= 0 || B > ws->max_B) return avg;
+    if (recurrent_steps <= 0) recurrent_steps = m->cfg.recurrent_steps;
+
+    int D  = m->cfg.d_model;
+    int V  = m->cfg.vocab_size;
+    int Pv = m->cfg.vision_patch_dim;
+    int Pa = m->cfg.audio_frame_dim;
+    int vside = (int)(sqrtf((float)(Pv / 3)) + 0.5f);
+    int use_vdct = (vside * vside * 3 == Pv) ? 1 : 0;
+
+    if (run_backward) {
+        ama10_param_zero_grad(&m->params);
+        for (int w = 0; w < n_workers; ++w) ama10_param_zero_grad(&workers[w].params);
+    }
+
+    int *T_list    = (int *)calloc((size_t)B, sizeof(int));
+    int *T_offsets = (int *)calloc((size_t)B, sizeof(int));
+    int *M_list    = (int *)calloc((size_t)B, sizeof(int));
+    int *M_offsets = (int *)calloc((size_t)B, sizeof(int));
+
+    int T_total = 0;
+    for (int b = 0; b < B; ++b) {
+        T_list[b] = items[b].T;
+        T_offsets[b] = T_total;
+        T_total += T_list[b];
+    }
+
+    /* Stage 1: Parallel Input Encoding + PS-DC+CSC Dynamic Chunking across B items */
+    int b;
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        const AMA10BatchItem *it = &items[b];
+        int Tb = it->T;
+        int toff = T_offsets[b];
+        float *x_in_b = ws->x_in_cat     + (size_t)toff * D;
+        float *vsp_b  = ws->vis_spec_cat + (size_t)toff * Pv;
+        float *asp_b  = ws->aud_spec_cat + (size_t)toff * Pa;
+
+        for (int t = 0; t < Tb; ++t) {
+            int mod  = it->mod  ? (it->mod[t]  % 3) : AMA10_MOD_TEXT;
+            int role = it->role ? (it->role[t] % 4) : AMA10_ROLE_RAW;
+            float *xt = x_in_b + (size_t)t * D;
+            if (mod == AMA10_MOD_VISION && it->vis_in) {
+                float *vs = vsp_b + (size_t)t * Pv;
+                if (use_vdct) ama10_vision_patch_to_dct(it->vis_in + (size_t)t * Pv, vs, vside);
+                else memcpy(vs, it->vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+                ama10_linear_forward(xt, vs, m->w_vis_in, m->b_vis_in, 1, Pv, D, 0, 0);
+            } else if (mod == AMA10_MOD_AUDIO && it->aud_in) {
+                float *as = asp_b + (size_t)t * Pa;
+                ama10_dct1d_ortho(it->aud_in + (size_t)t * Pa, as, Pa);
+                ama10_linear_forward(xt, as, m->w_aud_in, m->b_aud_in, 1, Pa, D, 0, 0);
+            } else {
+                int tok = it->tokens ? it->tokens[t] : AMA10_TOK_BOS;
+                if (tok < 0 || tok >= V) tok = 0;
+                memcpy(xt, m->embed_byte + (size_t)tok * D, (size_t)D * sizeof(float));
+                if (m->embed_ng2 && t >= 1 && (!it->mod || it->mod[t - 1] == AMA10_MOD_TEXT)) {
+                    int p1 = it->tokens ? it->tokens[t - 1] : AMA10_TOK_BOS;
+                    uint32_t h2 = fnv1a_ng2(p1, tok, m->cfg.ngram2_buckets);
+                    const float *e2 = m->embed_ng2 + (size_t)h2 * D;
+                    for (int d = 0; d < D; ++d) xt[d] += 0.5f * e2[d];
+                    if (m->embed_ng3 && t >= 2 && (!it->mod || it->mod[t - 2] == AMA10_MOD_TEXT)) {
+                        int p2 = it->tokens ? it->tokens[t - 2] : AMA10_TOK_BOS;
+                        uint32_t h3 = fnv1a_ng3(p2, p1, tok, m->cfg.ngram3_buckets);
+                        const float *e3 = m->embed_ng3 + (size_t)h3 * D;
+                        for (int d = 0; d < D; ++d) xt[d] += 0.5f * e3[d];
+                    }
+                }
+            }
+            const float *me = m->embed_mod  + (size_t)mod  * D;
+            const float *re = m->embed_role + (size_t)role * D;
+            for (int d = 0; d < D; ++d) xt[d] += me[d] + re[d];
+        }
+        M_list[b] = ama10_chunker_encode(&m->chunker, &ws->chunk_caches[b], x_in_b, it->mod, Tb);
+    }
+
+    int M_total = 0;
+    for (int i = 0; i < B; ++i) {
+        M_offsets[i] = M_total;
+        memcpy(ws->z_chunk_cat + (size_t)M_total * D, ws->chunk_caches[i].z_chunk,
+               (size_t)M_list[i] * (size_t)D * sizeof(float));
+        M_total += M_list[i];
+    }
+
+    /* Stage 2: Ragged-Batched RTX 4050 GPU Recurrent Core Forward */
+    ama10_core_forward_batched(&m->core, &ws->core_cache, ws->z_chunk_cat, ws->z_core_cat,
+                               M_list, M_offsets, B, M_total, recurrent_steps);
+
+    /* Stage 3: Parallel Dechunking + Single Batched RTX 4050 GPU LM Head Projection */
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        ama10_chunker_decode(&m->chunker, &ws->chunk_caches[b],
+                             ws->z_core_cat + (size_t)M_offsets[b] * D,
+                             ws->o_out_cat  + (size_t)T_offsets[b] * D);
+    }
+
+    ama10_linear_forward(ws->logits_cat, ws->o_out_cat, m->w_lm, NULL, T_total, D, V, 0, 0);
+
+    float *do_out_cat  = run_backward ? ama10_alloc_f32((size_t)T_total * (size_t)D) : NULL;
+    float *dlogits_cat = run_backward ? ama10_alloc_f32((size_t)T_total * (size_t)V) : NULL;
+    float *dz_core_cat = run_backward ? ama10_alloc_f32((size_t)M_total * (size_t)D) : NULL;
+    float *dz_chunk_cat= run_backward ? ama10_alloc_f32((size_t)M_total * (size_t)D) : NULL;
+
+    double sum_tot = 0.0, sum_txt = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
+    int cnt_vis = 0, cnt_aud = 0;
+
+    /* Stage 4: Parallel Text CE + SR-RF Vision/Audio Flow Forward/Backward across B items */
+#ifdef AMA10_USE_OPENMP
+    #pragma omp parallel for num_threads(n_workers) schedule(dynamic) \
+        reduction(+:sum_tot,sum_txt,sum_vis,sum_aud,sum_jepa,sum_rat,cnt_vis,cnt_aud) if(B > 1)
+#endif
+    for (b = 0; b < B; ++b) {
+        int tid = 0;
+#ifdef AMA10_USE_OPENMP
+        tid = omp_get_thread_num();
+#endif
+        if (tid >= n_workers) tid = 0;
+        AMA10Model *wk = &workers[tid];
+        const AMA10BatchItem *it = &items[b];
+        int Tb   = it->T;
+        int Mb   = M_list[b];
+        int toff = T_offsets[b];
+        int moff = M_offsets[b];
+
+        const float *logits_b = ws->logits_cat + (size_t)toff * V;
+        const float *o_out_b  = ws->o_out_cat  + (size_t)toff * D;
+        float       *dlog_b   = run_backward ? (dlogits_cat + (size_t)toff * V) : NULL;
+        float       *do_b     = run_backward ? (do_out_cat  + (size_t)toff * D) : NULL;
+
+        float txt_l = 0.0f, vis_l = 0.0f, aud_l = 0.0f, jepa_l = 0.0f;
+        int valid_text = 0;
+        if (it->target_tokens) {
+            txt_l = ama10_cross_entropy_forward_backward(dlog_b, logits_b, it->target_tokens, Tb, V, &valid_text);
+        }
+
+        AMA10Rng local_rng;
+        uint64_t fseed = flow_seeds ? flow_seeds[b] : (uint64_t)(b + 1) * 131ULL;
+        ama10_rng_seed(&local_rng, fseed ? fseed : 17ULL);
+
+        int n_vis = 0, n_aud = 0;
+        for (int t = 0; t < Tb; ++t) {
+            if (it->vis_has_target && it->vis_has_target[t] && it->vis_target) n_vis++;
+            if (it->aud_has_target && it->aud_has_target[t] && it->aud_target) n_aud++;
+        }
+        if (n_vis > 0) {
+            float *noise   = ama10_alloc_f32((size_t)Pv);
+            float *vt_spec = ama10_alloc_f32((size_t)Pv);
+            float inv_nv = 1.0f / (float)n_vis;
+            float sv = 0.0f;
+            for (int t = 0; t < Tb; ++t) {
+                if (!(it->vis_has_target && it->vis_has_target[t])) continue;
+                float tau = 0.85f * ama10_rng_uniform(&local_rng);
+                for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(&local_rng);
+                if (use_vdct) ama10_vision_patch_to_dct(it->vis_target + (size_t)t * Pv, vt_spec, vside);
+                else memcpy(vt_spec, it->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+                const float *prev_vs = (it->mod && it->mod[t] == AMA10_MOD_VISION && it->vis_in)
+                                     ? (ws->vis_spec_cat + (size_t)(toff + t) * Pv) : NULL;
+                sv += flow_head_step(&wk->vis_flow, vt_spec, o_out_b + (size_t)t * D,
+                                     prev_vs,
+                                     tau, noise, inv_nv, run_backward,
+                                     run_backward ? (do_b + (size_t)t * D) : NULL);
+            }
+            vis_l = sv * inv_nv;
+            sum_vis += vis_l;
+            cnt_vis++;
+            free(noise); free(vt_spec);
+        }
+        if (n_aud > 0) {
+            float *noise   = ama10_alloc_f32((size_t)Pa);
+            float *at_spec = ama10_alloc_f32((size_t)Pa);
+            float inv_na = 1.0f / (float)n_aud;
+            float sa = 0.0f;
+            for (int t = 0; t < Tb; ++t) {
+                if (!(it->aud_has_target && it->aud_has_target[t])) continue;
+                float tau = 0.85f * ama10_rng_uniform(&local_rng);
+                for (int i = 0; i < Pa; ++i) noise[i] = ama10_rng_normal(&local_rng);
+                ama10_dct1d_ortho(it->aud_target + (size_t)t * Pa, at_spec, Pa);
+                const float *prev_as = (it->mod && it->mod[t] == AMA10_MOD_AUDIO && it->aud_in)
+                                     ? (ws->aud_spec_cat + (size_t)(toff + t) * Pa) : NULL;
+                sa += flow_head_step(&wk->aud_flow, at_spec, o_out_b + (size_t)t * D,
+                                     prev_as,
+                                     tau, noise, inv_na, run_backward,
+                                     run_backward ? (do_b + (size_t)t * D) : NULL);
+            }
+            aud_l = sa * inv_na;
+            sum_aud += aud_l;
+            cnt_aud++;
+            free(noise); free(at_spec);
+        }
+
+        /* Latent Chunk JEPA forward loss (backward deferred after decode_backward!) */
+        int jepa_pairs = (Mb > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (Mb - 1) : 0;
+        if (jepa_pairs > 0) {
+            const float *zcore_b = ws->z_core_cat + (size_t)moff * D;
+            float *jp_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            float *jp_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            float *jt_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            ama10_linear_forward(jp_raw, zcore_b, m->w_jepa, NULL, jepa_pairs, D, D, 0, 0);
+            ama10_l2norm_forward(jp_n, NULL, jp_raw, jepa_pairs, D, 1e-6f);
+            ama10_l2norm_forward(jt_n, NULL, ws->chunk_caches[b].z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
+            double js = 0.0;
+            for (int p = 0; p < jepa_pairs; ++p) {
+                float cv = 0.0f;
+                for (int d = 0; d < D; ++d) cv += jp_n[(size_t)p * D + d] * jt_n[(size_t)p * D + d];
+                js += (double)(1.0f - cv);
+            }
+            jepa_l = (float)(js / (double)jepa_pairs);
+            free(jp_raw); free(jp_n); free(jt_n);
+        }
+
+        float tot_l = txt_l + vis_l + aud_l
+                    + m->cfg.jepa_loss_weight * jepa_l
+                    + m->cfg.ratio_loss_weight * ws->chunk_caches[b].ratio_loss;
+        sum_tot  += tot_l;
+        sum_txt  += txt_l;
+        sum_jepa += jepa_l;
+        sum_rat  += ws->chunk_caches[b].actual_ratio;
+    }
+
+    /* Stage 5: Full Batched Analytical Backward Pass */
+    if (run_backward) {
+        /* 5A. Single Batched RTX 4050 GPU LM Head Backward (dlogits_cat -> do_out_cat & m->dw_lm) */
+        ama10_linear_backward(do_out_cat, m->dw_lm, NULL, dlogits_cat, ws->o_out_cat, m->w_lm,
+                              T_total, D, V, 0, 0);
+
+        float *de_local_cat = ama10_alloc_f32((size_t)T_total * (size_t)D);
+        float *ddelta_cat   = ama10_alloc_f32((size_t)T_total * (size_t)D);
+        float *dp_accum_cat = ama10_alloc_f32((size_t)T_total);
+
+        /* 5B. Parallel Dechunk Backward + JEPA Backward across B items */
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
+#endif
+        for (b = 0; b < B; ++b) {
+            int tid = 0;
+#ifdef AMA10_USE_OPENMP
+            tid = omp_get_thread_num();
+#endif
+            if (tid >= n_workers) tid = 0;
+            AMA10Model *wk = &workers[tid];
+            int Mb   = M_list[b];
+            int toff = T_offsets[b];
+            int moff = M_offsets[b];
+            const float *zcore_b = ws->z_core_cat + (size_t)moff * D;
+            float       *dzc_b   = dz_core_cat    + (size_t)moff * D;
+
+            ama10_chunker_decode_backward(&wk->chunker, &ws->chunk_caches[b], zcore_b,
+                                          do_out_cat + (size_t)toff * D,
+                                          dzc_b,
+                                          de_local_cat + (size_t)toff * D,
+                                          ddelta_cat   + (size_t)toff * D,
+                                          dp_accum_cat + (size_t)toff);
+
+            int jepa_pairs = (Mb > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (Mb - 1) : 0;
+            if (jepa_pairs > 0) {
+                float *jp_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                float *jp_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                float *jp_inv = ama10_alloc_f32((size_t)jepa_pairs);
+                float *jt_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                float *dj_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                float *dj_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+
+                ama10_linear_forward(jp_raw, zcore_b, m->w_jepa, NULL, jepa_pairs, D, D, 0, 0);
+                ama10_l2norm_forward(jp_n, jp_inv, jp_raw, jepa_pairs, D, 1e-6f);
+                ama10_l2norm_forward(jt_n, NULL, ws->chunk_caches[b].z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
+                float jscale = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
+                for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dj_n[i] = jscale * jt_n[i];
+                ama10_l2norm_backward(dj_raw, dj_n, jp_n, jp_inv, jepa_pairs, D);
+                ama10_linear_backward(dzc_b, wk->dw_jepa, NULL, dj_raw, zcore_b, m->w_jepa,
+                                      jepa_pairs, D, D, 0, 0);
+                free(jp_raw); free(jp_n); free(jp_inv); free(jt_n); free(dj_n); free(dj_raw);
+            }
+        }
+
+        /* 5C. Ragged-Batched RTX 4050 GPU Recurrent Core Backward (directly into m->core grads!) */
+        ama10_core_backward_batched(&m->core, &ws->core_cache, ws->z_chunk_cat,
+                                    dz_core_cat, dz_chunk_cat, M_list, M_offsets, B, M_total);
+
+        /* 5D. Parallel Chunker Encode Backward + Input Encoder Backward across B items */
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
+#endif
+        for (b = 0; b < B; ++b) {
+            int tid = 0;
+#ifdef AMA10_USE_OPENMP
+            tid = omp_get_thread_num();
+#endif
+            if (tid >= n_workers) tid = 0;
+            AMA10Model *wk = &workers[tid];
+            const AMA10BatchItem *it = &items[b];
+            int Tb   = it->T;
+            int toff = T_offsets[b];
+            int moff = M_offsets[b];
+            float *dx_in = ama10_alloc_f32((size_t)Tb * (size_t)D);
+
+            ama10_chunker_encode_backward(&wk->chunker, &ws->chunk_caches[b],
+                                          ws->x_in_cat + (size_t)toff * D,
+                                          dz_chunk_cat + (size_t)moff * D,
+                                          de_local_cat + (size_t)toff * D,
+                                          ddelta_cat   + (size_t)toff * D,
+                                          dp_accum_cat + (size_t)toff,
+                                          dx_in);
+
+            const float *vsp_b = ws->vis_spec_cat + (size_t)toff * Pv;
+            const float *asp_b = ws->aud_spec_cat + (size_t)toff * Pa;
+            for (int t = 0; t < Tb; ++t) {
+                int mod  = it->mod  ? (it->mod[t]  % 3) : AMA10_MOD_TEXT;
+                int role = it->role ? (it->role[t] % 4) : AMA10_ROLE_RAW;
+                const float *dxt = dx_in + (size_t)t * D;
+                float *dme = wk->dembed_mod  + (size_t)mod  * D;
+                float *dre = wk->dembed_role + (size_t)role * D;
+                for (int d = 0; d < D; ++d) {
+                    dme[d] += dxt[d];
+                    dre[d] += dxt[d];
+                }
+                if (mod == AMA10_MOD_VISION && it->vis_in) {
+                    ama10_linear_backward(NULL, wk->dw_vis_in, wk->db_vis_in, dxt,
+                                          vsp_b + (size_t)t * Pv, m->w_vis_in, 1, Pv, D, 0, 0);
+                } else if (mod == AMA10_MOD_AUDIO && it->aud_in) {
+                    ama10_linear_backward(NULL, wk->dw_aud_in, wk->db_aud_in, dxt,
+                                          asp_b + (size_t)t * Pa, m->w_aud_in, 1, Pa, D, 0, 0);
+                } else {
+                    int tok = it->tokens ? it->tokens[t] : AMA10_TOK_BOS;
+                    if (tok < 0 || tok >= V) tok = 0;
+                    float *deb = wk->dembed_byte + (size_t)tok * D;
+                    for (int d = 0; d < D; ++d) deb[d] += dxt[d];
+                    if (wk->dembed_ng2 && t >= 1 && (!it->mod || it->mod[t - 1] == AMA10_MOD_TEXT)) {
+                        int p1 = it->tokens ? it->tokens[t - 1] : AMA10_TOK_BOS;
+                        uint32_t h2 = fnv1a_ng2(p1, tok, m->cfg.ngram2_buckets);
+                        float *de2 = wk->dembed_ng2 + (size_t)h2 * D;
+                        for (int d = 0; d < D; ++d) de2[d] += 0.5f * dxt[d];
+                        if (wk->dembed_ng3 && t >= 2 && (!it->mod || it->mod[t - 2] == AMA10_MOD_TEXT)) {
+                            int p2 = it->tokens ? it->tokens[t - 2] : AMA10_TOK_BOS;
+                            uint32_t h3 = fnv1a_ng3(p2, p1, tok, m->cfg.ngram3_buckets);
+                            float *de3 = wk->dembed_ng3 + (size_t)h3 * D;
+                            for (int d = 0; d < D; ++d) de3[d] += 0.5f * dxt[d];
+                        }
+                    }
+                }
+            }
+            free(dx_in);
+        }
+
+        /* 5E. Parallel reduce worker non-core grads into master & scale all master grads by 1/B */
+        float inv_B = 1.0f / (float)B;
+        int n_params = (int)m->params.count;
+        int pi;
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for schedule(dynamic) if(m->params.total_numel > 65536)
+#endif
+        for (pi = 0; pi < n_params; ++pi) {
+            float *dst = m->params.items[pi].grad;
+            size_t n = m->params.items[pi].numel;
+            for (int w = 0; w < n_workers; ++w) {
+                const float *src = workers[w].params.items[pi].grad;
+                for (size_t j = 0; j < n; ++j) dst[j] += src[j];
+            }
+            for (size_t j = 0; j < n; ++j) dst[j] *= inv_B;
+        }
+
+        free(de_local_cat);
+        free(ddelta_cat);
+        free(dp_accum_cat);
+    }
+
+    avg.total_loss         = (float)(sum_tot / (double)B);
+    avg.text_ce_loss       = (float)(sum_txt / (double)B);
+    avg.jepa_loss          = (float)(sum_jepa / (double)B);
+    avg.vision_flow_loss   = cnt_vis > 0 ? (float)(sum_vis / (double)cnt_vis) : 0.0f;
+    avg.audio_flow_loss    = cnt_aud > 0 ? (float)(sum_aud / (double)cnt_aud) : 0.0f;
+    avg.actual_chunk_ratio = (float)(sum_rat / (double)B);
+    avg.n_chunks           = M_total / B;
+    if (out_vis_cnt) *out_vis_cnt = cnt_vis;
+    if (out_aud_cnt) *out_aud_cnt = cnt_aud;
+    if (out_sum_T)   *out_sum_T   = T_total;
+    if (out_sum_M)   *out_sum_M   = M_total;
+
+    free(T_list); free(T_offsets); free(M_list); free(M_offsets);
+    free(do_out_cat); free(dlogits_cat); free(dz_core_cat); free(dz_chunk_cat);
+    return avg;
 }
 
 /* ---------------- Any-to-Any Generation (Text / Image PPM / Audio WAV) ---------------- */
@@ -633,7 +1264,8 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
     int n = ama10_utf8_encode(prompt_utf8, toks, max_T - n_patches - 2, 1, 0);
     toks[n++] = AMA10_TOK_IMG_START;
 
-    float *patches = ama10_alloc_f32((size_t)n_patches * (size_t)Pv);
+    float *patches   = ama10_alloc_f32((size_t)n_patches * (size_t)Pv);
+    float *prev_spec = ama10_alloc_f32((size_t)Pv);
 
     for (int p = 0; p < n_patches && n < max_T; ++p) {
         AMA10BatchItem item;
@@ -646,7 +1278,11 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
 
         const float *cond = m->o_out_buf + (size_t)(n - 1) * D;
         float *patch_out = patches + (size_t)p * Pv;
-        ama10_flow_sample(&m->vis_flow, cond, patch_out, flow_steps, &rng);
+        float *spec_tmp = ama10_alloc_f32((size_t)Pv);
+        ama10_flow_sample(&m->vis_flow, cond, p > 0 ? prev_spec : NULL, spec_tmp, flow_steps, &rng);
+        memcpy(prev_spec, spec_tmp, (size_t)Pv * sizeof(float));
+        ama10_vision_dct_to_patch(spec_tmp, patch_out, patch_side);
+        free(spec_tmp);
 
         /* Feed generated continuous patch directly back into omni stream! */
         mods[n] = AMA10_MOD_VISION;
@@ -658,16 +1294,17 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
     int img_h = grid_h * patch_side;
     unsigned char *rgb = (unsigned char *)calloc((size_t)img_w * (size_t)img_h * 3, 1);
 
+    /* Boustrophedon (Snake) 2D patch scan order: 100% consecutive patches are physically adjacent! */
     for (int gy = 0; gy < grid_h; ++gy) {
-        for (int gx = 0; gx < grid_w; ++gx) {
-            const float *patch = patches + (size_t)(gy * grid_w + gx) * Pv;
+        for (int gx_step = 0; gx_step < grid_w; ++gx_step) {
+            int gx = (gy & 1) ? (grid_w - 1 - gx_step) : gx_step;
+            const float *patch = patches + (size_t)(gy * grid_w + gx_step) * Pv;
             for (int py = 0; py < patch_side; ++py) {
                 for (int px = 0; px < patch_side; ++px) {
                     int iy = gy * patch_side + py;
                     int ix = gx * patch_side + px;
                     for (int c = 0; c < 3; ++c) {
                         float val = patch[(py * patch_side + px) * 3 + c];
-                        /* Map [-1, 1] -> [0, 255] */
                         float v01 = 0.5f * (val + 1.0f);
                         if (v01 < 0.0f) v01 = 0.0f;
                         if (v01 > 1.0f) v01 = 1.0f;
@@ -691,6 +1328,7 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
     free(mods);
     free(vis);
     free(patches);
+    free(prev_spec);
     free(rgb);
     return rc;
 }
@@ -725,9 +1363,14 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
     int n = ama10_utf8_encode(prompt_utf8, toks, max_T - n_frames - 2, 1, 0);
     toks[n++] = AMA10_TOK_AUD_START;
 
-    int total_samples = n_frames * Pa;
+    int hop = Pa / 2;
+    if (hop < 1) hop = 1;
+    int total_samples = Pa + (n_frames - 1) * hop;
+    float *wave_acc = ama10_alloc_f32((size_t)total_samples);
+    float *win_acc  = ama10_alloc_f32((size_t)total_samples);
     int16_t *pcm = (int16_t *)calloc((size_t)total_samples, sizeof(int16_t));
     float *frame = ama10_alloc_f32((size_t)Pa);
+    float *prev_spec = ama10_alloc_f32((size_t)Pa);
 
     for (int f = 0; f < n_frames && n < max_T; ++f) {
         AMA10BatchItem item;
@@ -739,19 +1382,33 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
         ama10_model_forward_backward(m, &item, recurrent_steps, 0, 0);
 
         const float *cond = m->o_out_buf + (size_t)(n - 1) * D;
-        ama10_flow_sample(&m->aud_flow, cond, frame, flow_steps, &rng);
+        float *spec_tmp = ama10_alloc_f32((size_t)Pa);
+        ama10_flow_sample(&m->aud_flow, cond, f > 0 ? prev_spec : NULL, spec_tmp, flow_steps, &rng);
+        memcpy(prev_spec, spec_tmp, (size_t)Pa * sizeof(float));
+        ama10_idct1d_ortho(spec_tmp, frame, Pa);
+        free(spec_tmp);
 
         mods[n] = AMA10_MOD_AUDIO;
         memcpy(aud + (size_t)n * Pa, frame, (size_t)Pa * sizeof(float));
         n++;
 
-        for (int s = 0; s < Pa; ++s) {
-            float v = frame[s];
-            if (v < -1.0f) v = -1.0f;
-            if (v >  1.0f) v =  1.0f;
-            pcm[f * Pa + s] = (int16_t)(v * 32767.0f);
+        /* Smooth 50% overlap-add with raised-cosine Hann window (click-free speech synthesis) */
+        int base = f * hop;
+        for (int s = 0; s < Pa && (base + s) < total_samples; ++s) {
+            float w = 0.5f * (1.0f - cosf(6.283185307f * (float)(s + 0.5f) / (float)Pa));
+            wave_acc[base + s] += frame[s] * w;
+            win_acc[base + s]  += w;
         }
     }
+    for (int i = 0; i < total_samples; ++i) {
+        float v = win_acc[i] > 1e-6f ? (wave_acc[i] / win_acc[i]) : wave_acc[i];
+        if (v < -1.0f) v = -1.0f;
+        if (v >  1.0f) v =  1.0f;
+        pcm[i] = (int16_t)(v * 32767.0f);
+    }
+    free(wave_acc);
+    free(win_acc);
+    free(prev_spec);
 
     FILE *fp = fopen(wav_path, "wb");
     int rc = -1;
