@@ -1,0 +1,29 @@
+name: AMA-10 C11 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Pure-C11 Engine
+        run: cmake --build build --parallel
+
+      - name: Run Verification & Analytical Gradient-Check Suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke Test CLI Info & Train
+        run: |
+          ./build/ama10 info --preset nano --qat --quest
+          ./build/ama10 train --preset micro --steps 20 --depth 2 --qat --quest --out build/ci_tmp.ama10 --export-q build/ci_tmp.ama10q
+          ./build/ama10 audit --ckpt build/ci_tmp.ama10 --depth 2

@@ -1,0 +1,35 @@
+# Build & compiled outputs
+build/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+
+# Large checkpoints, datasets, generated media
+data/
+*.ama10
+*.ama10q
+*.ama10d
+*.ppm
+*.wav
+*.bin
+
+# Secrets & environment
+.env
+.env.*
+*.key
+*.pem
+*_token*
+
+# Editor & OS junk
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
