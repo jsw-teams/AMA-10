@@ -276,10 +276,22 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
     worker->chunker.w_k     = rebind_data(&master->params, &worker->params, worker->chunker.w_k);
     worker->chunker.w_dec   = rebind_data(&master->params, &worker->params, worker->chunker.w_dec);
     worker->chunker.g_fuse  = rebind_data(&master->params, &worker->params, worker->chunker.g_fuse);
+    if (worker->chunker.use_psdc) {
+        worker->chunker.w_pred   = rebind_data(&master->params, &worker->params, worker->chunker.w_pred);
+        worker->chunker.b_pred   = rebind_data(&master->params, &worker->params, worker->chunker.b_pred);
+        worker->chunker.gamma_s  = rebind_data(&master->params, &worker->params, worker->chunker.gamma_s);
+        worker->chunker.gamma_c  = rebind_data(&master->params, &worker->params, worker->chunker.gamma_c);
+        worker->chunker.beta_mod = rebind_data(&master->params, &worker->params, worker->chunker.beta_mod);
+        worker->chunker.w_sgate  = rebind_data(&master->params, &worker->params, worker->chunker.w_sgate);
+        worker->chunker.b_sgate  = rebind_data(&master->params, &worker->params, worker->chunker.b_sgate);
+    }
 
     worker->core.g_prelude = rebind_data(&master->params, &worker->params, worker->core.g_prelude);
     worker->core.g_inj     = rebind_data(&master->params, &worker->params, worker->core.g_inj);
     worker->core.gamma_inj = rebind_data(&master->params, &worker->params, worker->core.gamma_inj);
+    if (worker->core.use_psdc && worker->core.eta_fb) {
+        worker->core.eta_fb = rebind_data(&master->params, &worker->params, worker->core.eta_fb);
+    }
     worker->core.g_coda    = rebind_data(&master->params, &worker->params, worker->core.g_coda);
 
     for (int l = 0; l < worker->core.n_layers; ++l) {
@@ -361,7 +373,8 @@ void ama10_model_print_summary(const AMA10Model *m) {
            m->cfg.n_core_layers, m->cfg.recurrent_steps);
     printf("  Omni streams: UTF-8 Bytes(vocab=%d) | VisionPatch(%d) | AudioFrame(%d)\n",
            m->cfg.vocab_size, m->cfg.vision_patch_dim, m->cfg.audio_frame_dim);
-    printf("  Dynamic Chunking target ratio: %.2f | QAT b1.58=%d | QuEST FWHT=%d\n",
+    printf("  Dynamic Chunking (%s) target ratio: %.2f | QAT b1.58=%d | QuEST FWHT=%d\n",
+           m->cfg.use_psdc ? "AMA-10 Original PS-DC+CLEF" : "H-Net Baseline",
            m->cfg.target_chunk_ratio, m->cfg.use_qat_ternary, m->cfg.use_hadamard_quest);
     printf("  Total params: %zu (Muon 2D: %zu | AdamW 1D/Emb: %zu)\n",
            m->params.total_numel, mat2d, other);
@@ -404,8 +417,8 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         for (int d = 0; d < D; ++d) xt[d] += me[d];
     }
 
-    /* 2. H-Net Dynamic Chunking (T -> M) */
-    int M = ama10_chunker_encode(&m->chunker, &m->chunk_cache, m->x_in_buf, T);
+    /* 2. Dynamic Chunking (T -> M) */
+    int M = ama10_chunker_encode(&m->chunker, &m->chunk_cache, m->x_in_buf, item->mod, T);
     rep.n_chunks = M;
     rep.actual_chunk_ratio = m->chunk_cache.actual_ratio;
     rep.chunk_ratio_loss = m->chunk_cache.ratio_loss;
@@ -492,17 +505,18 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         float *dz_core_out = ama10_alloc_f32((size_t)M * (size_t)D);
         float *dz_core_in  = ama10_alloc_f32((size_t)M * (size_t)D);
         float *de_local    = ama10_alloc_f32((size_t)T * (size_t)D);
+        float *ddelta      = ama10_alloc_f32((size_t)T * (size_t)D);
         float *dp_accum    = ama10_alloc_f32((size_t)T);
         float *dx_in       = ama10_alloc_f32((size_t)T * (size_t)D);
 
         ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
-                                      do_out, dz_core_out, de_local, dp_accum);
+                                      do_out, dz_core_out, de_local, ddelta, dp_accum);
 
         ama10_core_backward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                             dz_core_out, dz_core_in);
 
         ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_in_buf,
-                                      dz_core_in, de_local, dp_accum, dx_in);
+                                      dz_core_in, de_local, ddelta, dp_accum, dx_in);
 
         /* Input encoder backward */
         for (int t = 0; t < T; ++t) {
@@ -528,6 +542,7 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         free(dz_core_out);
         free(dz_core_in);
         free(de_local);
+        free(ddelta);
         free(dp_accum);
         free(dx_in);
     }

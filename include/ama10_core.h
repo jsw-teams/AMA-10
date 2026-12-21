@@ -60,12 +60,14 @@ typedef struct {
     int n_layers;
     int D, n_heads, n_kv_heads, head_dim, d_ff;
     int default_recurrent_steps;
+    int use_psdc; /* Enables AMA-10 Cross-Loop Error-Feedback (CLEF) */
     AMA10Layer *layers;
 
-    /* Prelude / Input-Injection / Coda norms & scalar injection weight */
+    /* Prelude / Input-Injection / Coda norms & scalar injection / error-feedback weights */
     float *g_prelude, *dg_prelude; /* [D] */
     float *g_inj,     *dg_inj;     /* [D] */
     float *gamma_inj, *dgamma_inj; /* [1] */
+    float *eta_fb,    *deta_fb;    /* [1] CLEF momentum/error-feedback scalar */
     float *g_coda,    *dg_coda;    /* [D] */
 } AMA10Core;
 

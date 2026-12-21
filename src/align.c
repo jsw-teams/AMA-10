@@ -155,16 +155,17 @@ AMA10LossReport ama10_model_distill_forward_backward(AMA10Model *m,
         float *dz_core_out = ama10_alloc_f32((size_t)M * (size_t)D);
         float *dz_core_in  = ama10_alloc_f32((size_t)M * (size_t)D);
         float *de_local    = ama10_alloc_f32((size_t)T * (size_t)D);
+        float *ddelta      = ama10_alloc_f32((size_t)T * (size_t)D);
         float *dp_accum    = ama10_alloc_f32((size_t)T);
         float *dx_in       = ama10_alloc_f32((size_t)T * (size_t)D);
 
         ama10_linear_backward(do_out, m->dw_lm, NULL, dlogits, m->o_out_buf, m->w_lm, T, D, V, 0, 0);
         ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
-                                      do_out, dz_core_out, de_local, dp_accum);
+                                      do_out, dz_core_out, de_local, ddelta, dp_accum);
         ama10_core_backward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                             dz_core_out, dz_core_in);
         ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_in_buf,
-                                      dz_core_in, de_local, dp_accum, dx_in);
+                                      dz_core_in, de_local, ddelta, dp_accum, dx_in);
 
         for (int t = 0; t < T; ++t) {
             int mod = item->mod ? item->mod[t] : AMA10_MOD_TEXT;
@@ -183,6 +184,7 @@ AMA10LossReport ama10_model_distill_forward_backward(AMA10Model *m,
         free(dz_core_out);
         free(dz_core_in);
         free(de_local);
+        free(ddelta);
         free(dp_accum);
         free(dx_in);
     }
@@ -380,16 +382,17 @@ AMA10GRPOReport ama10_grpo_step(AMA10Model *m, AMA10Optimizer *opt,
             float *dz_core_out = ama10_alloc_f32((size_t)M * (size_t)D);
             float *dz_core_in  = ama10_alloc_f32((size_t)M * (size_t)D);
             float *de_local    = ama10_alloc_f32((size_t)T * (size_t)D);
+            float *ddelta      = ama10_alloc_f32((size_t)T * (size_t)D);
             float *dp_accum    = ama10_alloc_f32((size_t)T);
             float *dx_in       = ama10_alloc_f32((size_t)T * (size_t)D);
 
             ama10_linear_backward(do_out, m->dw_lm, NULL, dlogits, m->o_out_buf, m->w_lm, T, D, V, 0, 0);
             ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
-                                          do_out, dz_core_out, de_local, dp_accum);
+                                          do_out, dz_core_out, de_local, ddelta, dp_accum);
             ama10_core_backward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                                 dz_core_out, dz_core_in);
             ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_in_buf,
-                                          dz_core_in, de_local, dp_accum, dx_in);
+                                          dz_core_in, de_local, ddelta, dp_accum, dx_in);
 
             for (int t = 0; t < T; ++t) {
                 int tok = roll_toks[g][t];
@@ -407,6 +410,7 @@ AMA10GRPOReport ama10_grpo_step(AMA10Model *m, AMA10Optimizer *opt,
             free(dz_core_out);
             free(dz_core_in);
             free(de_local);
+            free(ddelta);
             free(dp_accum);
             free(dx_in);
         }

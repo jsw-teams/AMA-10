@@ -1,4 +1,5 @@
 #include "ama10_tensor.h"
+#include "ama10_opencl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -305,16 +306,18 @@ void ama10_linear_forward(float *y, const float *x, const float *w, const float 
         w_eff = w_tmp;
     }
 
-    int o;
+    if (ama10_ocl_linear_forward(y, x_eff, w_eff, b, T, in_dim, out_dim) != 0) {
+        int o;
 #ifdef AMA10_USE_OPENMP
-    #pragma omp parallel for schedule(static) if(T * out_dim > 4096)
+        #pragma omp parallel for schedule(static) if(T * out_dim > 4096)
 #endif
-    for (o = 0; o < out_dim; ++o) {
-        const float *wo = w_eff + (size_t)o * in_dim;
-        float bias = b ? b[o] : 0.0f;
-        for (int t = 0; t < T; ++t) {
-            const float *xt = x_eff + (size_t)t * in_dim;
-            y[(size_t)t * out_dim + o] = bias + ama10_dot_f32(xt, wo, in_dim);
+        for (o = 0; o < out_dim; ++o) {
+            const float *wo = w_eff + (size_t)o * in_dim;
+            float bias = b ? b[o] : 0.0f;
+            for (int t = 0; t < T; ++t) {
+                const float *xt = x_eff + (size_t)t * in_dim;
+                y[(size_t)t * out_dim + o] = bias + ama10_dot_f32(xt, wo, in_dim);
+            }
         }
     }
 
@@ -363,17 +366,19 @@ void ama10_linear_backward(float *dx, float *dw, float *db,
     /* dx += dy @ W_eff (if FWHT: transform back by H since H^T = H) */
     if (dx) {
         float *dx_dst = do_fwht ? (dx_tmp = ama10_alloc_f32((size_t)T * (size_t)in_dim)) : dx;
-        int t;
+        if (ama10_ocl_linear_backward_dx(dx_dst, dy, w_eff, T, in_dim, out_dim) != 0) {
+            int t;
 #ifdef AMA10_USE_OPENMP
-        #pragma omp parallel for schedule(static) if(T * in_dim > 4096)
+            #pragma omp parallel for schedule(static) if(T * in_dim > 4096)
 #endif
-        for (t = 0; t < T; ++t) {
-            const float *dyt = dy + (size_t)t * out_dim;
-            float *dxt = dx_dst + (size_t)t * in_dim;
-            for (int o = 0; o < out_dim; ++o) {
-                float d = dyt[o];
-                const float *wo = w_eff + (size_t)o * in_dim;
-                ama10_axpy_f32(dxt, wo, d, in_dim);
+            for (t = 0; t < T; ++t) {
+                const float *dyt = dy + (size_t)t * out_dim;
+                float *dxt = dx_dst + (size_t)t * in_dim;
+                for (int o = 0; o < out_dim; ++o) {
+                    float d = dyt[o];
+                    const float *wo = w_eff + (size_t)o * in_dim;
+                    ama10_axpy_f32(dxt, wo, d, in_dim);
+                }
             }
         }
         if (do_fwht) {
@@ -389,16 +394,18 @@ void ama10_linear_backward(float *dx, float *dw, float *db,
     /* dw += dy^T @ X_eff (STE for ternary QAT; inverse FWHT if rotated) */
     if (dw) {
         float *dw_dst = do_fwht ? (dw_tmp = ama10_alloc_f32((size_t)out_dim * (size_t)in_dim)) : dw;
-        int o;
+        if (ama10_ocl_linear_backward_dw(dw_dst, dy, x_eff, T, in_dim, out_dim) != 0) {
+            int o;
 #ifdef AMA10_USE_OPENMP
-        #pragma omp parallel for schedule(static) if(out_dim * in_dim > 4096)
+            #pragma omp parallel for schedule(static) if(out_dim * in_dim > 4096)
 #endif
-        for (o = 0; o < out_dim; ++o) {
-            float *dwo = dw_dst + (size_t)o * in_dim;
-            for (int t = 0; t < T; ++t) {
-                float d = dy[(size_t)t * out_dim + o];
-                const float *xt = x_eff + (size_t)t * in_dim;
-                ama10_axpy_f32(dwo, xt, d, in_dim);
+            for (o = 0; o < out_dim; ++o) {
+                float *dwo = dw_dst + (size_t)o * in_dim;
+                for (int t = 0; t < T; ++t) {
+                    float d = dy[(size_t)t * out_dim + o];
+                    const float *xt = x_eff + (size_t)t * in_dim;
+                    ama10_axpy_f32(dwo, xt, d, in_dim);
+                }
             }
         }
         if (do_fwht) {

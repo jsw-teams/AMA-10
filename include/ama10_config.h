@@ -55,6 +55,7 @@ typedef struct {
     float ratio_loss_weight;  /* Weight for H-Net ratio-balancing auxiliary loss  */
     int use_qat_ternary;    /* 0=FP32, 1=Native BitNet b1.58 STE QAT              */
     int use_hadamard_quest; /* 0=off,  1=QuEST FWHT pre-rotation before QAT       */
+    int use_psdc;           /* 1=AMA-10 Original PS-DC + CLEF, 0=H-Net baseline   */
     uint64_t seed;          /* Deterministic PRNG seed for random weight init     */
 } AMA10Config;
 
@@ -66,6 +67,7 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     cfg.flow_steps         = 8;
     cfg.use_qat_ternary    = 0;
     cfg.use_hadamard_quest = 0;
+    cfg.use_psdc           = 1; /* Default: AMA-10 Original PS-DC + CLEF */
     cfg.seed               = 20261221ULL;
 
     switch (preset) {

@@ -1,0 +1,60 @@
+#ifndef AMA10_OPENCL_H
+#define AMA10_OPENCL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * AMA-10 Zero-SDK Pure-C11 Dynamic OpenCL GPU Backend
+ * Dynamically loads OpenCL.dll (Windows) / libOpenCL.so (Linux) at runtime,
+ * automatically targets NVIDIA RTX 4050 (or specified platform/device), and
+ * compiles tiled 16x16 shared-local-memory SGEMM kernels for forward/backward/Muon.
+ */
+
+typedef struct {
+    int      available;
+    int      enabled;
+    int      platform_idx;
+    int      device_idx;
+    char     platform_name[128];
+    char     device_name[128];
+    uint32_t compute_units;
+    uint64_t global_mem_bytes;
+    uint64_t local_mem_bytes;
+    uint64_t gpu_calls;
+    double   gpu_flops;
+} AMA10OpenCLInfo;
+
+/* Initialize OpenCL backend on target platform/device (-1,-1 = auto-select discrete NVIDIA/AMD GPU).
+   Returns 0 on success, non-zero if unavailable (clean CPU fallback). */
+int  ama10_ocl_init(int platform_idx, int device_idx);
+void ama10_ocl_shutdown(void);
+
+int  ama10_ocl_is_enabled(void);
+void ama10_ocl_set_enabled(int enabled);
+AMA10OpenCLInfo ama10_ocl_get_info(void);
+
+/* GPU-accelerated Linear Forward/Backward (thread-safe, persistent device scratch buffers):
+   Y[T, out] = X[T, in] @ W[out, in]^T + b[out]
+   Returns 0 if executed on GPU, non-zero to fall back to CPU. */
+int ama10_ocl_linear_forward(float *y, const float *x, const float *w, const float *b,
+                             int T, int in_dim, int out_dim);
+
+int ama10_ocl_linear_backward_dx(float *dx, const float *dy, const float *w,
+                                 int T, int in_dim, int out_dim);
+
+int ama10_ocl_linear_backward_dw(float *dw, const float *dy, const float *x,
+                                 int T, int in_dim, int out_dim);
+
+/* Self-test: validates RTX 4050 OpenCL SGEMM numerical parity vs CPU and reports GFLOP/s */
+int ama10_ocl_self_test(double *out_gflops, float *out_max_err);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AMA10_OPENCL_H */

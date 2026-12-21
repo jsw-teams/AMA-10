@@ -25,11 +25,19 @@ void ama10_core_init(AMA10Core *core, const AMA10Config *cfg,
     core->head_dim = cfg->head_dim;
     core->d_ff = cfg->d_ff;
     core->default_recurrent_steps = cfg->recurrent_steps;
+    core->use_psdc = cfg->use_psdc;
 
     core->g_prelude = ama10_param_register(params, core->D, 1, 0, "core.g_prelude", rng, 0.0f, 1);
     core->g_inj     = ama10_param_register(params, core->D, 1, 0, "core.g_inj",     rng, 0.0f, 1);
     core->gamma_inj = ama10_param_register(params, 1,       1, 0, "core.gamma_inj", rng, 0.0f, 1);
     core->gamma_inj[0] = 0.5f;
+    core->eta_fb    = NULL;
+    core->deta_fb   = NULL;
+    if (core->use_psdc) {
+        core->eta_fb  = ama10_param_register(params, 1, 1, 0, "core.eta_fb", rng, 0.0f, 0);
+        core->eta_fb[0] = 0.25f;
+        core->deta_fb = find_grad(params, core->eta_fb);
+    }
     core->g_coda    = ama10_param_register(params, core->D, 1, 0, "core.g_coda",    rng, 0.0f, 1);
 
     core->dg_prelude = find_grad(params, core->g_prelude);
@@ -615,6 +623,7 @@ void ama10_core_forward(const AMA10Core *core, AMA10CoreCache *cache,
     memcpy(cache->h_states, cache->x_prelude, MD * sizeof(float)); /* h^(0) = x_prelude */
 
     float gamma = core->gamma_inj[0];
+    float eta   = (core->use_psdc && core->eta_fb) ? core->eta_fb[0] : 0.0f;
     float *buf_a = ama10_alloc_f32(MD);
     float *buf_b = ama10_alloc_f32(MD);
 
@@ -625,9 +634,18 @@ void ama10_core_forward(const AMA10Core *core, AMA10CoreCache *cache,
         float       *irstd  = cache->inj_rstd + (size_t)r * (size_t)M;
         float       *iout   = cache->inj_out  + (size_t)r * MD;
 
-        /* Input injection: u^(r) = RMSNorm(h^(r) + gamma * x_prelude) */
-        for (size_t i = 0; i < MD; ++i) {
-            ipre[i] = h_curr[i] + gamma * cache->x_prelude[i];
+        /* AMA-10 CLEF Input Injection:
+           r == 0: u^(0) = RMSNorm(h^(0) + gamma * x_prelude)
+           r >= 1: u^(r) = RMSNorm(h^(r) + gamma * x_prelude + eta_fb * (h^(r) - h^(r-1))) */
+        if (core->use_psdc && core->eta_fb && r >= 1) {
+            const float *h_prev = cache->h_states + (size_t)(r - 1) * MD;
+            for (size_t i = 0; i < MD; ++i) {
+                ipre[i] = h_curr[i] + gamma * cache->x_prelude[i] + eta * (h_curr[i] - h_prev[i]);
+            }
+        } else {
+            for (size_t i = 0; i < MD; ++i) {
+                ipre[i] = h_curr[i] + gamma * cache->x_prelude[i];
+            }
         }
         ama10_rmsnorm_forward(iout, irstd, ipre, core->g_inj, M, D, 1e-5f);
 
@@ -655,8 +673,10 @@ void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
     int D = core->D;
     size_t MD = (size_t)M * (size_t)D;
     float gamma = core->gamma_inj[0];
+    float eta   = (core->use_psdc && core->eta_fb) ? core->eta_fb[0] : 0.0f;
 
     float *dh = ama10_alloc_f32(MD);
+    float *dh_skip = ama10_alloc_f32(MD);
     float *dx_prelude = ama10_alloc_f32(MD);
     float *buf_a = ama10_alloc_f32(MD);
     float *buf_b = ama10_alloc_f32(MD);
@@ -666,7 +686,7 @@ void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
     const float *h_final = cache->h_states + (size_t)R * MD;
     ama10_rmsnorm_backward(dh, core->dg_coda, dz_out, h_final, core->g_coda, cache->coda_rstd, M, D);
 
-    /* Exact BPTT across all R recurrent iterations */
+    /* Exact BPTT across all R recurrent iterations (including CLEF skip-residual) */
     for (int r = R - 1; r >= 0; --r) {
         memcpy(buf_a, dh, MD * sizeof(float));
         for (int l = core->n_layers - 1; l >= 0; --l) {
@@ -682,10 +702,27 @@ void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
         ama10_rmsnorm_backward(dinj_pre, core->dg_inj, buf_a, ipre, core->g_inj, irstd, M, D);
 
         float dgamma_acc = 0.0f;
-        for (size_t i = 0; i < MD; ++i) {
-            dh[i] = dinj_pre[i];
-            dx_prelude[i] += gamma * dinj_pre[i];
-            dgamma_acc    += dinj_pre[i] * cache->x_prelude[i];
+        if (core->use_psdc && core->eta_fb && r >= 1) {
+            const float *h_curr = cache->h_states + (size_t)r * MD;
+            const float *h_prev = cache->h_states + (size_t)(r - 1) * MD;
+            float deta_acc = 0.0f;
+            for (size_t i = 0; i < MD; ++i) {
+                float di = dinj_pre[i];
+                dx_prelude[i] += gamma * di;
+                dgamma_acc    += di * cache->x_prelude[i];
+                deta_acc      += di * (h_curr[i] - h_prev[i]);
+                dh[i]          = (1.0f + eta) * di + dh_skip[i];
+                dh_skip[i]     = -eta * di;
+            }
+            core->deta_fb[0] += deta_acc;
+        } else {
+            for (size_t i = 0; i < MD; ++i) {
+                float di = dinj_pre[i];
+                dx_prelude[i] += gamma * di;
+                dgamma_acc    += di * cache->x_prelude[i];
+                dh[i]          = di + dh_skip[i];
+                dh_skip[i]     = 0.0f;
+            }
         }
         core->dgamma_inj[0] += dgamma_acc;
     }
@@ -698,6 +735,7 @@ void ama10_core_backward(const AMA10Core *core, const AMA10CoreCache *cache,
                            core->g_prelude, cache->prelude_rstd, M, D);
 
     free(dh);
+    free(dh_skip);
     free(dx_prelude);
     free(buf_a);
     free(buf_b);

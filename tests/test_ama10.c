@@ -7,6 +7,7 @@
 #include "ama10_data.h"
 #include "ama10_align.h"
 #include "ama10_eval.h"
+#include "ama10_opencl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -242,8 +243,8 @@ static void test_end_to_end_gradcheck(void) {
         }
     }
 
-    CHECK(checked >= 70 && bad_count == 0,
-          "Verified %d/%zu tensors (GDN + GQA + RoPE + H-Net + R=2 BPTT + Flow): 0 mismatches, max abs_err=%.2e (%s)",
+    CHECK(checked >= 75 && bad_count == 0,
+          "Verified %d/%zu tensors (PS-DC + CLEF + GDN + GQA + RoPE + R=2 BPTT + JiT Flow): 0 mismatches, max abs_err=%.2e (%s)",
           checked, m.params.count, worst_abs, worst_name);
 
     for (size_t i = 0; i < m.params.count; ++i) free(ana_grads[i]);
@@ -464,6 +465,23 @@ static void test_distill_grpo_and_data(void) {
     ama10_model_free(&m);
 }
 
+/* 7. Zero-SDK OpenCL RTX 4050 GPU Backend Self-Test & Parity Check */
+static void test_opencl_gpu(void) {
+    printf("\n[Test 7] Zero-SDK Dynamic OpenCL GPU Backend (RTX 4050 SGEMM Parity)\n");
+    if (ama10_ocl_init(-1, -1) != 0) {
+        printf("  [SKIP] No OpenCL GPU detected in this environment (CPU fallback active)\n");
+        return;
+    }
+    AMA10OpenCLInfo gi = ama10_ocl_get_info();
+    double gflops = 0.0;
+    float max_err = 0.0f;
+    int rc = ama10_ocl_self_test(&gflops, &max_err);
+    CHECK(rc == 0 && max_err < 1e-3f,
+          "OpenCL GPU [%s] 512^3 SGEMM parity err=%.2e (< 1e-3), %.1f GFLOP/s",
+          gi.device_name, max_err, gflops);
+    ama10_ocl_shutdown();
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  AMA-10 Pure-C11 Verification & Gradient-Check Suite\n");
@@ -476,6 +494,7 @@ int main(void) {
     test_convergence(0, 0, "FP32");
     test_convergence(1, 1, "QAT-b1.58+QuEST-FWHT");
     test_distill_grpo_and_data();
+    test_opencl_gpu();
 
     printf("\n============================================================\n");
     if (g_failures == 0) {

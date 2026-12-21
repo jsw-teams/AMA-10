@@ -4,6 +4,7 @@
 #include "ama10_data.h"
 #include "ama10_align.h"
 #include "ama10_eval.h"
+#include "ama10_opencl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -135,15 +136,16 @@ static AMA10Preset parse_preset(const char *s) {
 }
 
 static void print_usage(void) {
-    printf("AMA-10 v0.2.0 Pure-C11 Parallel AVX2+FMA Any-to-Any Edge Framework\n");
+    printf("AMA-10 v0.4.0 Pure-C11 PS-DC+CLEF + OpenCL GPU Any-to-Any Edge Framework\n");
     printf("Usage:\n");
-    printf("  ama10 info     [--preset micro|nano|val50m|edge1b] [--qat] [--quest]\n");
-    printf("  ama10 train    [--preset micro|nano] [--data train.ama10d] [--resume ckpt.ama10]\n");
-    printf("                 [--steps N] [--batch-size B] [--depth R] [--qat] [--quest]\n");
-    printf("                 [--progressive-qat] [--lr-muon F] [--lr-adamw F]\n");
+    printf("  ama10 gpu-test [--platform P] [--device D]\n");
+    printf("  ama10 info     [--preset micro|nano|small|val50m|edge1b] [--qat] [--quest] [--no-psdc]\n");
+    printf("  ama10 train    [--preset micro|nano|small|val50m] [--data train.ama10d] [--resume ckpt.ama10]\n");
+    printf("                 [--steps N] [--batch-size B] [--depth R] [--qat] [--quest] [--progressive-qat]\n");
+    printf("                 [--no-psdc] [--gpu] [--platform P] [--device D] [--lr-muon F] [--lr-adamw F]\n");
     printf("                 [--out ckpt.ama10] [--export-q edge.ama10q]\n");
-    printf("  ama10 rlvr     --ckpt in.ama10 [--steps N] [--group-size G] [--depth R] [--out out.ama10]\n");
-    printf("  ama10 audit    --ckpt in.ama10 [--val val.ama10d] [--depth R] [--report audit.md]\n");
+    printf("  ama10 rlvr     --ckpt in.ama10 [--steps N] [--group-size G] [--depth R] [--gpu] [--out out.ama10]\n");
+    printf("  ama10 audit    --ckpt in.ama10 [--val val.ama10d] [--depth R] [--gpu] [--report audit.md]\n");
     printf("  ama10 generate --ckpt in.ama10 [--prompt TEXT] [--depth R] [--ppm out.ppm] [--wav out.wav]\n");
 }
 
@@ -162,6 +164,10 @@ int main(int argc, char **argv) {
     int use_qat = 0;
     int use_quest = 0;
     int progressive_qat = 0;
+    int use_psdc = 1;
+    int use_gpu = 0;
+    int ocl_platform = -1;
+    int ocl_device = -1;
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
     const char *ckpt_path = "ama10_ckpt.ama10";
@@ -184,6 +190,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--qat") == 0) use_qat = 1;
         else if (strcmp(argv[i], "--quest") == 0) use_quest = 1;
         else if (strcmp(argv[i], "--progressive-qat") == 0) progressive_qat = 1;
+        else if (strcmp(argv[i], "--no-psdc") == 0) use_psdc = 0;
+        else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
+        else if (strcmp(argv[i], "--platform") == 0 && i + 1 < argc) ocl_platform = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) ocl_device = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
@@ -200,11 +210,42 @@ int main(int argc, char **argv) {
 
     if (batch_size < 1) batch_size = 1;
 
+    if (strcmp(cmd, "gpu-test") == 0) {
+        if (ama10_ocl_init(ocl_platform, ocl_device) != 0) {
+            fprintf(stderr, "[OpenCL] No GPU device available.\n");
+            return 1;
+        }
+        AMA10OpenCLInfo gi = ama10_ocl_get_info();
+        printf("[OpenCL] Platform %d: %s | GPU %d: %s | CUs=%u | VRAM=%.0f MB | LocalMem=%llu KB\n",
+               gi.platform_idx, gi.platform_name, gi.device_idx, gi.device_name,
+               gi.compute_units, (double)gi.global_mem_bytes / (1024.0 * 1024.0),
+               (unsigned long long)(gi.local_mem_bytes / 1024));
+        double gflops = 0.0;
+        float max_err = 0.0f;
+        int rc = ama10_ocl_self_test(&gflops, &max_err);
+        printf("[OpenCL] 512x512x512 Tiled SGEMM Self-Test: %s | Throughput=%.1f GFLOP/s | MaxErr=%.2e\n",
+               rc == 0 ? "PASS" : "FAIL", gflops, max_err);
+        ama10_ocl_shutdown();
+        return rc == 0 ? 0 : 1;
+    }
+
+    if (use_gpu) {
+        if (ama10_ocl_init(ocl_platform, ocl_device) == 0) {
+            AMA10OpenCLInfo gi = ama10_ocl_get_info();
+            printf("[OpenCL] Active GPU: %s (P%d:D%d, CUs=%u, VRAM=%.0f MB)\n",
+                   gi.device_name, gi.platform_idx, gi.device_idx,
+                   gi.compute_units, (double)gi.global_mem_bytes / (1024.0 * 1024.0));
+        } else {
+            printf("[OpenCL] GPU unavailable; falling back cleanly to AVX2+FMA CPU.\n");
+        }
+    }
+
     if (strcmp(cmd, "info") == 0) {
         AMA10Config cfg = ama10_config_preset(preset);
         if (depth > 0) cfg.recurrent_steps = depth;
         cfg.use_qat_ternary = use_qat;
         cfg.use_hadamard_quest = use_quest;
+        cfg.use_psdc = use_psdc;
         AMA10Model m;
         ama10_model_init(&m, &cfg);
         ama10_model_print_summary(&m);
@@ -242,6 +283,7 @@ int main(int argc, char **argv) {
             if (depth > 0) cfg.recurrent_steps = depth;
             cfg.use_qat_ternary = progressive_qat ? 0 : use_qat;
             cfg.use_hadamard_quest = progressive_qat ? 0 : use_quest;
+            cfg.use_psdc = use_psdc;
             ama10_model_init(&m, &cfg);
         }
         ama10_model_print_summary(&m);
@@ -395,6 +437,12 @@ int main(int argc, char **argv) {
         free(workers);
         free(scratches);
         if (has_ds) ama10_dataset_free(&ds);
+        if (ama10_ocl_is_enabled()) {
+            AMA10OpenCLInfo gi = ama10_ocl_get_info();
+            printf("[OpenCL] GPU Offload Stats: calls=%llu | total=%.2f GFLOPs\n",
+                   (unsigned long long)gi.gpu_calls, gi.gpu_flops / 1.0e9);
+            ama10_ocl_shutdown();
+        }
         ama10_optim_free(&opt);
         ama10_model_free(&m);
         return 0;
@@ -445,6 +493,12 @@ int main(int argc, char **argv) {
                 printf("[Export] Re-exported 2-bit ternary edge package -> %s (%zu bytes)\n",
                        export_q_path, qbytes);
             }
+        }
+        if (ama10_ocl_is_enabled()) {
+            AMA10OpenCLInfo gi = ama10_ocl_get_info();
+            printf("[OpenCL] GPU Offload Stats: calls=%llu | total=%.2f GFLOPs\n",
+                   (unsigned long long)gi.gpu_calls, gi.gpu_flops / 1.0e9);
+            ama10_ocl_shutdown();
         }
         ama10_optim_free(&opt);
         ama10_model_free(&m);
