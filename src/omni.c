@@ -65,15 +65,19 @@ static void flow_head_init(AMA10FlowHead *fh, int in_dim, int cond_dim, int hidd
     fh->db2      = find_grad(params, fh->b2);
 }
 
-#define AMA10_SRRF_SIGMA   0.08f
-#define AMA10_SRRF_MAX_RES 0.50f
+#define AMA10_SRRF_SIGMA   0.05f
+#define AMA10_SRRF_MAX_RES 0.45f
+#define AMA10_DF_SIGMA     0.025f /* Diffusion Forcing noise on prev_spec for contractive rollout immunity */
 
-static inline int vis_snake_prev2_idx(int p, int grid_w) {
-    if (p < 2) return -1;
-    if (p < grid_w) return p - 2;
-    int r = p / grid_w;
-    int c = p % grid_w;
-    return (c == 0) ? (p - 2) : (grid_w * r - 1 - c);
+/* Consistent 2D Raster-Scan Causal Neighbors (grid_w = 4):
+   prev1 = ALWAYS exact LEFT neighbor (gx > 0 ? p - 1 : -1)
+   prev2 = ALWAYS exact TOP  neighbor (gy > 0 ? p - grid_w : -1)
+   Eliminates Boustrophedon left/right/top directional aliasing in W_skip & W_skip2! */
+static inline int vis_raster_left_idx(int p, int grid_w) {
+    return (p % grid_w) > 0 ? (p - 1) : -1;
+}
+static inline int vis_raster_top_idx(int p, int grid_w) {
+    return (p >= grid_w) ? (p - grid_w) : -1;
 }
 
 static inline uint32_t fnv1a_ng2(int b0, int b1, int buckets) {
@@ -109,21 +113,25 @@ static float flow_head_step(const AMA10FlowHead *fh,
 
     float *mu_hat   = ama10_alloc_f32((size_t)P);
     float *skip_mu  = (prev_spec || prev2_spec) ? ama10_alloc_f32((size_t)P) : NULL;
+    float *prev1_df = prev_spec  ? ama10_alloc_f32((size_t)P) : NULL;
+    float *prev2_df = prev2_spec ? ama10_alloc_f32((size_t)P) : NULL;
     float *cat_in   = ama10_alloc_f32((size_t)cat_dim);
     float *t_emb    = ama10_alloc_f32((size_t)D);
     float *h_pre    = ama10_alloc_f32((size_t)H);
     float *h_act    = ama10_alloc_f32((size_t)H);
     float *raw_r    = ama10_alloc_f32((size_t)P);
 
-    /* Stage A: 2nd-Order Multi-Neighbor Predictive Spectral Mean
-                mu_hat = W_mu @ cond + W_skip @ prev1 + W_skip2 @ prev2 + b_mu */
+    /* Stage A: 2nd-Order Multi-Neighbor Predictive Spectral Mean with Diffusion Forcing
+       (prev1_df = prev1 + sigma_df * noise -> enforces contractive W_skip + W_skip2, zero 3D/2D drift!) */
     ama10_linear_forward(mu_hat, cond, fh->w_mu, fh->b_mu, 1, D, P, 0, 0);
     if (prev_spec) {
-        ama10_linear_forward(skip_mu, prev_spec, fh->w_skip, NULL, 1, P, P, 0, 0);
+        for (int i = 0; i < P; ++i) prev1_df[i] = prev_spec[i] + AMA10_DF_SIGMA * noise[i];
+        ama10_linear_forward(skip_mu, prev1_df, fh->w_skip, NULL, 1, P, P, 0, 0);
         for (int i = 0; i < P; ++i) mu_hat[i] += skip_mu[i];
     }
     if (prev2_spec) {
-        ama10_linear_forward(skip_mu, prev2_spec, fh->w_skip2, NULL, 1, P, P, 0, 0);
+        for (int i = 0; i < P; ++i) prev2_df[i] = prev2_spec[i] - AMA10_DF_SIGMA * noise[P - 1 - i];
+        ama10_linear_forward(skip_mu, prev2_df, fh->w_skip2, NULL, 1, P, P, 0, 0);
         for (int i = 0; i < P; ++i) mu_hat[i] += skip_mu[i];
     }
 
@@ -172,10 +180,10 @@ static float flow_head_step(const AMA10FlowHead *fh,
 
         ama10_linear_backward(dcond_accum, fh->dw_mu, fh->db_mu, dmu_hat, cond, fh->w_mu, 1, D, P, 0, 0);
         if (prev_spec) {
-            ama10_linear_backward(NULL, fh->dw_skip, NULL, dmu_hat, prev_spec, fh->w_skip, 1, P, P, 0, 0);
+            ama10_linear_backward(NULL, fh->dw_skip, NULL, dmu_hat, prev1_df, fh->w_skip, 1, P, P, 0, 0);
         }
         if (prev2_spec) {
-            ama10_linear_backward(NULL, fh->dw_skip2, NULL, dmu_hat, prev2_spec, fh->w_skip2, 1, P, P, 0, 0);
+            ama10_linear_backward(NULL, fh->dw_skip2, NULL, dmu_hat, prev2_df, fh->w_skip2, 1, P, P, 0, 0);
         }
 
         free(dh_act);
@@ -185,6 +193,8 @@ static float flow_head_step(const AMA10FlowHead *fh,
 
     free(mu_hat);
     free(skip_mu);
+    free(prev1_df);
+    free(prev2_df);
     free(cat_in);
     free(t_emb);
     free(h_pre);
@@ -722,10 +732,13 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
             for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(frng);
             if (use_vdct) ama10_vision_patch_to_dct(item->vis_target + (size_t)t * Pv, vt_spec, vside);
             else memcpy(vt_spec, item->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
-            const float *prev_vs = (item->mod && item->mod[t] == AMA10_MOD_VISION && item->vis_in)
-                                 ? (vis_spec_in + (size_t)t * Pv) : NULL;
-            int p2 = vis_snake_prev2_idx(v_p, 4);
+            int p1 = vis_raster_left_idx(v_p, 4);
+            int p2 = vis_raster_top_idx(v_p, 4);
+            int t1 = v_start + p1 + 1;
             int t2 = v_start + p2 + 1;
+            const float *prev_vs  = (p1 >= 0 && t1 >= 0 && t1 < T && item->mod &&
+                                     item->mod[t1] == AMA10_MOD_VISION && item->vis_in)
+                                  ? (vis_spec_in + (size_t)t1 * Pv) : NULL;
             const float *prev2_vs = (p2 >= 0 && t2 >= 0 && t2 < T && item->mod &&
                                      item->mod[t2] == AMA10_MOD_VISION && item->vis_in)
                                   ? (vis_spec_in + (size_t)t2 * Pv) : NULL;
@@ -981,6 +994,13 @@ void ama10_batch_workspace_free(AMA10BatchWorkspace *ws) {
     memset(ws, 0, sizeof(*ws));
 }
 
+static int is_batched_worker_param(const char *name) {
+    if (!name) return 1;
+    if (strncmp(name, "core.", 5) == 0 || strncmp(name, "layer.", 6) == 0) return 0;
+    if (strcmp(name, "omni.w_lm") == 0 || strcmp(name, "omni.w_mtp2") == 0 || strcmp(name, "omni.w_mtp3") == 0) return 0;
+    return 1;
+}
+
 AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                                                    AMA10BatchWorkspace *ws,
                                                    AMA10Model *workers, int n_workers,
@@ -1011,7 +1031,18 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
 #endif
     if (run_backward) {
         ama10_param_zero_grad(&m->params);
-        for (int w = 0; w < n_workers; ++w) ama10_param_zero_grad(&workers[w].params);
+        int np = (int)m->params.count;
+        int w;
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for schedule(static) if(n_workers > 1)
+#endif
+        for (w = 0; w < n_workers; ++w) {
+            for (int pi = 0; pi < np; ++pi) {
+                if (is_batched_worker_param(m->params.items[pi].name)) {
+                    ama10_zero_f32(workers[w].params.items[pi].grad, workers[w].params.items[pi].numel);
+                }
+            }
+        }
     }
 #ifdef AMA10_USE_OPENMP
     if (prof) tp1 = omp_get_wtime();
@@ -1225,10 +1256,13 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                 for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(&local_rng);
                 if (use_vdct) ama10_vision_patch_to_dct(it->vis_target + (size_t)t * Pv, vt_spec, vside);
                 else memcpy(vt_spec, it->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
-                const float *prev_vs = (it->mod && it->mod[t] == AMA10_MOD_VISION && it->vis_in)
-                                     ? (ws->vis_spec_cat + (size_t)(toff + t) * Pv) : NULL;
-                int p2 = vis_snake_prev2_idx(v_p, 4);
+                int p1 = vis_raster_left_idx(v_p, 4);
+                int p2 = vis_raster_top_idx(v_p, 4);
+                int t1 = v_start + p1 + 1;
                 int t2 = v_start + p2 + 1;
+                const float *prev_vs  = (p1 >= 0 && t1 >= 0 && t1 < Tb && it->mod &&
+                                         it->mod[t1] == AMA10_MOD_VISION && it->vis_in)
+                                      ? (ws->vis_spec_cat + (size_t)(toff + t1) * Pv) : NULL;
                 const float *prev2_vs = (p2 >= 0 && t2 >= 0 && t2 < Tb && it->mod &&
                                          it->mod[t2] == AMA10_MOD_VISION && it->vis_in)
                                       ? (ws->vis_spec_cat + (size_t)(toff + t2) * Pv) : NULL;
@@ -1484,7 +1518,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
             }
         }
 
-        /* 5F. Parallel reduce worker non-core grads into master & scale all master grads by 1/B */
+        /* 5F. Zero-waste parallel reduce ONLY worker-touched grads into master & scale by 1/B */
         float inv_B = 1.0f / (float)B;
         int n_params = (int)m->params.count;
         int pi;
@@ -1494,9 +1528,11 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
         for (pi = 0; pi < n_params; ++pi) {
             float *dst = m->params.items[pi].grad;
             size_t n = m->params.items[pi].numel;
-            for (int w = 0; w < n_workers; ++w) {
-                const float *src = workers[w].params.items[pi].grad;
-                for (size_t j = 0; j < n; ++j) dst[j] += src[j];
+            if (is_batched_worker_param(m->params.items[pi].name)) {
+                for (int w = 0; w < n_workers; ++w) {
+                    const float *src = workers[w].params.items[pi].grad;
+                    for (size_t j = 0; j < n; ++j) dst[j] += src[j];
+                }
             }
             for (size_t j = 0; j < n; ++j) dst[j] *= inv_B;
         }
@@ -1634,8 +1670,9 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
         const float *cond = m->o_out_buf + (size_t)(n - 1) * D;
         float *patch_out = patches + (size_t)p * Pv;
         float *spec_dst  = all_specs + (size_t)p * Pv;
-        const float *p1_s = p > 0 ? (all_specs + (size_t)(p - 1) * Pv) : NULL;
-        int p2_idx = vis_snake_prev2_idx(p, grid_w);
+        int p1_idx = vis_raster_left_idx(p, grid_w);
+        int p2_idx = vis_raster_top_idx(p, grid_w);
+        const float *p1_s = p1_idx >= 0 ? (all_specs + (size_t)p1_idx * Pv) : NULL;
         const float *p2_s = p2_idx >= 0 ? (all_specs + (size_t)p2_idx * Pv) : NULL;
         ama10_flow_sample(&m->vis_flow, cond, p1_s, p2_s, spec_dst, flow_steps, &rng);
         ama10_vision_dct_to_patch(spec_dst, patch_out, patch_side);
@@ -1661,9 +1698,8 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
     unsigned char *rgb = (unsigned char *)calloc((size_t)img_w * (size_t)img_h * 3, 1);
 
     for (int gy = 0; gy < grid_h; ++gy) {
-        for (int gx_step = 0; gx_step < grid_w; ++gx_step) {
-            int gx = (gy & 1) ? (grid_w - 1 - gx_step) : gx_step;
-            const float *patch = patches + (size_t)(gy * grid_w + gx_step) * Pv;
+        for (int gx = 0; gx < grid_w; ++gx) {
+            const float *patch = patches + (size_t)(gy * grid_w + gx) * Pv;
             for (int py = 0; py < patch_side; ++py) {
                 float wy = 0.5f * (1.0f - cosf(6.283185307f * ((float)py + 0.5f) / (float)patch_side)) + 0.15f;
                 for (int px = 0; px < patch_side; ++px) {

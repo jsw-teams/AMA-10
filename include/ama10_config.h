@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.14"
+#define AMA10_VERSION_STR "2026.12.16"
 
 #ifdef __cplusplus
 extern "C" {

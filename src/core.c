@@ -1014,9 +1014,7 @@ static void gqa_mixer_batched_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
                 float max_s = -1e30f;
                 for (int s = 0; s <= t; ++s) {
                     const float *ks = kb + ((size_t)s * KVH + kh) * hd;
-                    float dot = 0.0f;
-                    for (int d = 0; d < hd; ++d) dot += qt[d] * ks[d];
-                    dot *= scale;
+                    float dot = core_dot_f32(qt, ks, hd) * scale;
                     pt[s] = dot;
                     if (dot > max_s) max_s = dot;
                 }
@@ -1033,9 +1031,8 @@ static void gqa_mixer_batched_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
                 float *yt = yb + ((size_t)t * H + h) * hd;
                 for (int d = 0; d < hd; ++d) yt[d] = 0.0f;
                 for (int s = 0; s <= t; ++s) {
-                    float p = pt[s];
                     const float *vs = vb + ((size_t)s * KVH + kh) * hd;
-                    for (int d = 0; d < hd; ++d) yt[d] += p * vs[d];
+                    core_axpy_f32(yt, vs, pt[s], hd);
                 }
             }
         }
@@ -1086,11 +1083,8 @@ static void gqa_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCac
                     const float *vs = vb  + ((size_t)s * KVH + kh) * hd;
                     float       *dvs = dvb + ((size_t)s * KVH + kh) * hd;
                     float p = pt[s];
-                    float dp = 0.0f;
-                    for (int d = 0; d < hd; ++d) {
-                        dvs[d] += p * dyt[d];
-                        dp     += dyt[d] * vs[d];
-                    }
+                    core_axpy_f32(dvs, dyt, p, hd);
+                    float dp = core_dot_f32(dyt, vs, hd);
                     dp_row[s] = dp;
                     sum_p_dp += p * dp;
                 }
@@ -1098,10 +1092,8 @@ static void gqa_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCac
                     float ds = pt[s] * (dp_row[s] - sum_p_dp) * scale;
                     const float *ks = kb  + ((size_t)s * KVH + kh) * hd;
                     float       *dks = dkb + ((size_t)s * KVH + kh) * hd;
-                    for (int d = 0; d < hd; ++d) {
-                        dqt[d] += ds * ks[d];
-                        dks[d] += ds * qt[d];
-                    }
+                    core_axpy_f32(dqt, ks, ds, hd);
+                    core_axpy_f32(dks, qt, ds, hd);
                 }
             }
         }

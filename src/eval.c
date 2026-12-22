@@ -133,13 +133,15 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 else v_p++;
                 if (++seen >= 2) {
                     const float *pvs = NULL, *p2vs = NULL;
-                    if (mod[t] == AMA10_MOD_VISION) {
-                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t * Pv, prev_v, vside);
-                        else memcpy(prev_v, vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+                    int p1 = (v_p % 4) > 0 ? (v_p - 1) : -1;
+                    int p2 = (v_p >= 4) ? (v_p - 4) : -1;
+                    int t1 = v_start + p1 + 1;
+                    int t2 = v_start + p2 + 1;
+                    if (p1 >= 0 && t1 >= 0 && t1 < item.T && mod[t1] == AMA10_MOD_VISION) {
+                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t1 * Pv, prev_v, vside);
+                        else memcpy(prev_v, vis_in + (size_t)t1 * Pv, (size_t)Pv * sizeof(float));
                         pvs = prev_v;
                     }
-                    int p2 = (v_p < 2) ? -1 : ((v_p < 4) ? (v_p - 2) : (((v_p % 4) == 0) ? (v_p - 2) : (4 * (v_p / 4) - 1 - (v_p % 4))));
-                    int t2 = v_start + p2 + 1;
                     if (p2 >= 0 && t2 >= 0 && t2 < item.T && mod[t2] == AMA10_MOD_VISION) {
                         if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t2 * Pv, prev2_v, vside);
                         else memcpy(prev2_v, vis_in + (size_t)t2 * Pv, (size_t)Pv * sizeof(float));
@@ -219,13 +221,15 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 else v_p++;
                 if (++seen >= 2) {
                     const float *pvs = NULL, *p2vs = NULL;
-                    if (mod[t] == AMA10_MOD_VISION) {
-                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t * Pv, prev_v, vside);
-                        else memcpy(prev_v, vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
+                    int p1 = (v_p % 4) > 0 ? (v_p - 1) : -1;
+                    int p2 = (v_p >= 4) ? (v_p - 4) : -1;
+                    int t1 = v_start + p1 + 1;
+                    int t2 = v_start + p2 + 1;
+                    if (p1 >= 0 && t1 >= 0 && t1 < item.T && mod[t1] == AMA10_MOD_VISION) {
+                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t1 * Pv, prev_v, vside);
+                        else memcpy(prev_v, vis_in + (size_t)t1 * Pv, (size_t)Pv * sizeof(float));
                         pvs = prev_v;
                     }
-                    int p2 = (v_p < 2) ? -1 : ((v_p < 4) ? (v_p - 2) : (((v_p % 4) == 0) ? (v_p - 2) : (4 * (v_p / 4) - 1 - (v_p % 4))));
-                    int t2 = v_start + p2 + 1;
                     if (p2 >= 0 && t2 >= 0 && t2 < item.T && mod[t2] == AMA10_MOD_VISION) {
                         if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t2 * Pv, prev2_v, vside);
                         else memcpy(prev2_v, vis_in + (size_t)t2 * Pv, (size_t)Pv * sizeof(float));

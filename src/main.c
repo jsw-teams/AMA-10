@@ -378,7 +378,12 @@ int main(int argc, char **argv) {
 
         uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
         AMA10Rng shuf_rng;
-        ama10_rng_seed(&shuf_rng, m.cfg.seed ^ 0x55AAULL);
+        uint64_t shuf_seed = m.cfg.seed ^ 0x55AAULL;
+        if (resume_path) {
+            /* Fresh shuffle stream on resume so multi-stage runs never replay identical step order */
+            shuf_seed ^= ((uint64_t)time(NULL) << 17) ^ ((uint64_t)steps * 0x9E3779B97F4A7C15ULL);
+        }
+        ama10_rng_seed(&shuf_rng, shuf_seed);
 
         for (int s = 1; s <= steps; ++s) {
             if (progressive_qat && !qat_engaged && s >= qat_switch_step) {
