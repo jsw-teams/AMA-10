@@ -152,25 +152,29 @@ AMA10LossReport ama10_model_distill_forward_backward(AMA10Model *m,
     if (run_backward) {
         int M = m->chunk_cache.M;
         float *do_out      = ama10_alloc_f32((size_t)T * (size_t)D);
+        float *du_dec      = ama10_alloc_f32((size_t)T * (size_t)D);
         float *dz_core_out = ama10_alloc_f32((size_t)M * (size_t)D);
         float *dz_core_in  = ama10_alloc_f32((size_t)M * (size_t)D);
         float *de_local    = ama10_alloc_f32((size_t)T * (size_t)D);
         float *ddelta      = ama10_alloc_f32((size_t)T * (size_t)D);
         float *dp_accum    = ama10_alloc_f32((size_t)T);
+        float *dx_benc     = ama10_alloc_f32((size_t)T * (size_t)D);
         float *dx_in       = ama10_alloc_f32((size_t)T * (size_t)D);
 
         ama10_linear_backward(do_out, m->dw_lm, NULL, dlogits, m->o_out_buf, m->w_lm, T, D, V, 0, 0);
+        ama10_core_backward(&m->byte_dec, &m->byte_dec_cache, m->u_dec_buf, do_out, du_dec);
         ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
-                                      do_out, dz_core_out, de_local, ddelta, dp_accum);
+                                      du_dec, dz_core_out, de_local, ddelta, dp_accum);
         ama10_core_backward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                             dz_core_out, dz_core_in);
-        ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_in_buf,
-                                      dz_core_in, de_local, ddelta, dp_accum, dx_in);
+        ama10_chunker_encode_backward(&m->chunker, &m->chunk_cache, m->x_benc_buf,
+                                      dz_core_in, de_local, ddelta, dp_accum, dx_benc);
+        ama10_core_backward(&m->byte_enc, &m->byte_enc_cache, m->x_in_buf, dx_benc, dx_in);
 
         for (int t = 0; t < T; ++t) {
             int mod = item->mod ? item->mod[t] : AMA10_MOD_TEXT;
             const float *dxt = dx_in + (size_t)t * D;
-            float *dme = m->dembed_mod + (size_t)(mod % 3) * D;
+            float *dme = m->dembed_mod + (size_t)(mod % AMA10_NUM_MODS) * D;
             for (int d = 0; d < D; ++d) dme[d] += dxt[d];
             if (mod == AMA10_MOD_TEXT) {
                 int tok = item->tokens ? item->tokens[t] : AMA10_TOK_BOS;
@@ -181,11 +185,13 @@ AMA10LossReport ama10_model_distill_forward_backward(AMA10Model *m,
         }
 
         free(do_out);
+        free(du_dec);
         free(dz_core_out);
         free(dz_core_in);
         free(de_local);
         free(ddelta);
         free(dp_accum);
+        free(dx_benc);
         free(dx_in);
     }
 

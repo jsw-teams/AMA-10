@@ -40,12 +40,15 @@ typedef struct {
     float   *vis_patches;
     uint16_t n_aud;
     float   *aud_frames;
+    uint16_t n_3d;
+    float   *geo3d_patches;
 } AMA10DataRecord;
 
 typedef struct {
     uint32_t         n_records;
     uint32_t         vision_patch_dim;
     uint32_t         audio_frame_dim;
+    uint32_t         geo3d_patch_dim;
     uint32_t         n_languages;
     AMA10DataRecord *records;
 } AMA10Dataset;
@@ -57,12 +60,13 @@ void ama10_dataset_free(AMA10Dataset *ds);
 /* Write a dataset to .ama10d binary shard */
 int  ama10_dataset_save(const AMA10Dataset *ds, const char *path);
 
-/* Materialize record `rec_idx` into an interleaved AMA10BatchItem (text + vision + audio) */
+/* Materialize record `rec_idx` into an interleaved AMA10BatchItem (text + vision + audio + 3D) */
 void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
                                    const AMA10Config *cfg,
                                    int *mod, int *toks, int *tgts,
                                    float *vis_in, float *vis_tgt, int *vis_has,
                                    float *aud_in, float *aud_tgt, int *aud_has,
+                                   float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
                                    AMA10BatchItem *out_item);
 
 #ifdef __cplusplus

@@ -29,7 +29,8 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                                                 int max_eval_records, int recurrent_steps,
                                                 uint64_t entropy_seed,
                                                 const char *out_ppm_path,
-                                                const char *out_wav_path) {
+                                                const char *out_wav_path,
+                                                const char *out_ply_path) {
     AMA10AuditReport rep;
     memset(&rep, 0, sizeof(rep));
 
@@ -63,23 +64,27 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
 
     /* 2. Randomized Held-Out Multimodal Evaluation (different random slice every run!) */
     int max_T = m->cfg.max_seq_len;
-    int Pv = m->cfg.vision_patch_dim;
-    int Pa = m->cfg.audio_frame_dim;
-    int D  = m->cfg.d_model;
+    int Pv  = m->cfg.vision_patch_dim;
+    int Pa  = m->cfg.audio_frame_dim;
+    int P3d = m->cfg.geo3d_patch_dim;
+    int D   = m->cfg.d_model;
 
-    int   *mod     = (int *)calloc((size_t)max_T, sizeof(int));
-    int   *toks    = (int *)calloc((size_t)max_T, sizeof(int));
-    int   *tgts    = (int *)calloc((size_t)max_T, sizeof(int));
-    float *vis_in  = ama10_alloc_f32((size_t)max_T * (size_t)Pv);
-    float *vis_tgt = ama10_alloc_f32((size_t)max_T * (size_t)Pv);
-    int   *vis_has = (int *)calloc((size_t)max_T, sizeof(int));
-    float *aud_in  = ama10_alloc_f32((size_t)max_T * (size_t)Pa);
-    float *aud_tgt = ama10_alloc_f32((size_t)max_T * (size_t)Pa);
-    int   *aud_has = (int *)calloc((size_t)max_T, sizeof(int));
+    int   *mod       = (int *)calloc((size_t)max_T, sizeof(int));
+    int   *toks      = (int *)calloc((size_t)max_T, sizeof(int));
+    int   *tgts      = (int *)calloc((size_t)max_T, sizeof(int));
+    float *vis_in    = ama10_alloc_f32((size_t)max_T * (size_t)Pv);
+    float *vis_tgt   = ama10_alloc_f32((size_t)max_T * (size_t)Pv);
+    int   *vis_has   = (int *)calloc((size_t)max_T, sizeof(int));
+    float *aud_in    = ama10_alloc_f32((size_t)max_T * (size_t)Pa);
+    float *aud_tgt   = ama10_alloc_f32((size_t)max_T * (size_t)Pa);
+    int   *aud_has   = (int *)calloc((size_t)max_T, sizeof(int));
+    float *geo3d_in  = ama10_alloc_f32((size_t)max_T * (size_t)P3d);
+    float *geo3d_tgt = ama10_alloc_f32((size_t)max_T * (size_t)P3d);
+    int   *geo3d_has = (int *)calloc((size_t)max_T, sizeof(int));
 
     double sum_ce = 0.0, sum_jepa = 0.0, sum_ratio = 0.0;
-    double sum_vrec_mse = 0.0, sum_arec_mse = 0.0, sum_asig_pow = 0.0;
-    int n_ce = 0, n_vrec = 0, n_arec = 0;
+    double sum_vrec_mse = 0.0, sum_arec_mse = 0.0, sum_asig_pow = 0.0, sum_3d_mse = 0.0;
+    int n_ce = 0, n_vrec = 0, n_arec = 0, n_3drec = 0;
     long total_bytes_proc = 0;
 
     int n_eval = 0;
@@ -89,13 +94,20 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         rep.eval_languages = (int)val_ds->n_languages;
     }
 
-    float *sample_v = ama10_alloc_f32((size_t)Pv);
-    float *sample_a = ama10_alloc_f32((size_t)Pa);
-    float *prev_v   = ama10_alloc_f32((size_t)Pv);
-    float *prev_a   = ama10_alloc_f32((size_t)Pa);
-    float *recon_v  = ama10_alloc_f32((size_t)Pv);
-    float *recon_a  = ama10_alloc_f32((size_t)Pa);
+    float *sample_v  = ama10_alloc_f32((size_t)Pv);
+    float *sample_a  = ama10_alloc_f32((size_t)Pa);
+    float *sample_3d = ama10_alloc_f32((size_t)P3d);
+    float *prev_v    = ama10_alloc_f32((size_t)Pv);
+    float *prev2_v   = ama10_alloc_f32((size_t)Pv);
+    float *prev_a    = ama10_alloc_f32((size_t)Pa);
+    float *prev2_a   = ama10_alloc_f32((size_t)Pa);
+    float *prev_3d   = ama10_alloc_f32((size_t)P3d);
+    float *prev2_3d  = ama10_alloc_f32((size_t)P3d);
+    float *recon_v   = ama10_alloc_f32((size_t)Pv);
+    float *recon_a   = ama10_alloc_f32((size_t)Pa);
+    float *recon_3d  = ama10_alloc_f32((size_t)P3d);
     int vside = (int)(sqrtf((float)(Pv / 3)) + 0.5f);
+    int n3d_pts = P3d / 6;
 
     clock_t t0 = clock();
     for (int i = 0; i < n_eval; ++i) {
@@ -104,7 +116,8 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         ama10_dataset_make_batch_item(val_ds, rec_idx, &m->cfg,
                                       mod, toks, tgts,
                                       vis_in, vis_tgt, vis_has,
-                                      aud_in, aud_tgt, aud_has, &item);
+                                      aud_in, aud_tgt, aud_has,
+                                      geo3d_in, geo3d_tgt, geo3d_has, &item);
         AMA10LossReport r = ama10_model_forward_backward(m, &item, recurrent_steps, 0, ama10_rng_u64(&live_rng) | 1ULL);
         total_bytes_proc += item.T;
         sum_ce    += (double)r.text_ce_loss;
@@ -113,17 +126,27 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         n_ce++;
 
         if (r.vision_flow_loss > 0.0f && n_vrec < 32) {
-            int seen = 0;
+            int seen = 0, v_start = -1, v_p = 0;
             for (int t = 0; t < item.T; ++t) {
-                if (vis_has[t] && ++seen >= 2) {
-                    const float *pvs = NULL;
+                if (!vis_has[t]) continue;
+                if (v_start < 0 || mod[t] != AMA10_MOD_VISION) { v_start = t; v_p = 0; }
+                else v_p++;
+                if (++seen >= 2) {
+                    const float *pvs = NULL, *p2vs = NULL;
                     if (mod[t] == AMA10_MOD_VISION) {
                         if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t * Pv, prev_v, vside);
                         else memcpy(prev_v, vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
                         pvs = prev_v;
                     }
+                    int p2 = (v_p < 2) ? -1 : ((v_p < 4) ? (v_p - 2) : (((v_p % 4) == 0) ? (v_p - 2) : (4 * (v_p / 4) - 1 - (v_p % 4))));
+                    int t2 = v_start + p2 + 1;
+                    if (p2 >= 0 && t2 >= 0 && t2 < item.T && mod[t2] == AMA10_MOD_VISION) {
+                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t2 * Pv, prev2_v, vside);
+                        else memcpy(prev2_v, vis_in + (size_t)t2 * Pv, (size_t)Pv * sizeof(float));
+                        p2vs = prev2_v;
+                    }
                     ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)t * D,
-                                      pvs, sample_v, m->cfg.flow_steps, &live_rng);
+                                      pvs, p2vs, sample_v, m->cfg.flow_steps, &live_rng);
                     if (vside * vside * 3 == Pv) ama10_vision_dct_to_patch(sample_v, recon_v, vside);
                     else memcpy(recon_v, sample_v, (size_t)Pv * sizeof(float));
                     double mse = 0.0;
@@ -141,13 +164,17 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
             int seen = 0;
             for (int t = 0; t < item.T; ++t) {
                 if (aud_has[t] && ++seen >= 2) {
-                    const float *pas = NULL;
+                    const float *pas = NULL, *p2as = NULL;
                     if (mod[t] == AMA10_MOD_AUDIO) {
                         ama10_dct1d_ortho(aud_in + (size_t)t * Pa, prev_a, Pa);
                         pas = prev_a;
                     }
+                    if (t >= 1 && mod[t] == AMA10_MOD_AUDIO && mod[t - 1] == AMA10_MOD_AUDIO) {
+                        ama10_dct1d_ortho(aud_in + (size_t)(t - 1) * Pa, prev2_a, Pa);
+                        p2as = prev2_a;
+                    }
                     ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)t * D,
-                                      pas, sample_a, m->cfg.flow_steps, &live_rng);
+                                      pas, p2as, sample_a, m->cfg.flow_steps, &live_rng);
                     ama10_idct1d_ortho(sample_a, recon_a, Pa);
                     double mse = 0.0, spow = 0.0;
                     const float *gt = aud_tgt + (size_t)t * Pa;
@@ -167,33 +194,45 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
     if (dt < 1e-4) dt = 1e-4;
     rep.throughput_bytes_per_sec = (double)total_bytes_proc / dt;
 
-    /* Ensure held-out Vision & Audio SR-RF fidelity are always measured over >= 8 random unseen media records */
-    if (val_ds && val_ds->n_records > 0 && (n_vrec < 16 || n_arec < 16)) {
-        uint32_t *v_ids = (uint32_t *)malloc(val_ds->n_records * sizeof(uint32_t));
-        uint32_t *a_ids = (uint32_t *)malloc(val_ds->n_records * sizeof(uint32_t));
-        uint32_t nv_ids = 0, na_ids = 0;
+    /* Ensure held-out Vision, Audio & 3D PSC-SRRF fidelity are always measured over >= 8 random unseen records */
+    if (val_ds && val_ds->n_records > 0 && (n_vrec < 16 || n_arec < 16 || n_3drec < 16)) {
+        uint32_t *v_ids  = (uint32_t *)malloc(val_ds->n_records * sizeof(uint32_t));
+        uint32_t *a_ids  = (uint32_t *)malloc(val_ds->n_records * sizeof(uint32_t));
+        uint32_t *g3_ids = (uint32_t *)malloc(val_ds->n_records * sizeof(uint32_t));
+        uint32_t nv_ids = 0, na_ids = 0, n3_ids = 0;
         for (uint32_t r = 0; r < val_ds->n_records; ++r) {
             if (val_ds->records[r].n_vis > 0) v_ids[nv_ids++] = r;
             if (val_ds->records[r].n_aud > 0) a_ids[na_ids++] = r;
+            if (val_ds->records[r].n_3d  > 0) g3_ids[n3_ids++] = r;
         }
         for (int k = 0; k < 8 && nv_ids > 0 && n_vrec < 48; ++k) {
             uint32_t rid = v_ids[ama10_rng_u64(&live_rng) % nv_ids];
             AMA10BatchItem item;
             ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
                                           mod, toks, tgts, vis_in, vis_tgt, vis_has,
-                                          aud_in, aud_tgt, aud_has, &item);
+                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
             ama10_model_forward_backward(m, &item, recurrent_steps, 0, ama10_rng_u64(&live_rng) | 1ULL);
-            int seen = 0;
+            int seen = 0, v_start = -1, v_p = 0;
             for (int t = 0; t < item.T && n_vrec < 48; ++t) {
-                if (vis_has[t] && ++seen >= 2) {
-                    const float *pvs = NULL;
+                if (!vis_has[t]) continue;
+                if (v_start < 0 || mod[t] != AMA10_MOD_VISION) { v_start = t; v_p = 0; }
+                else v_p++;
+                if (++seen >= 2) {
+                    const float *pvs = NULL, *p2vs = NULL;
                     if (mod[t] == AMA10_MOD_VISION) {
                         if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t * Pv, prev_v, vside);
                         else memcpy(prev_v, vis_in + (size_t)t * Pv, (size_t)Pv * sizeof(float));
                         pvs = prev_v;
                     }
+                    int p2 = (v_p < 2) ? -1 : ((v_p < 4) ? (v_p - 2) : (((v_p % 4) == 0) ? (v_p - 2) : (4 * (v_p / 4) - 1 - (v_p % 4))));
+                    int t2 = v_start + p2 + 1;
+                    if (p2 >= 0 && t2 >= 0 && t2 < item.T && mod[t2] == AMA10_MOD_VISION) {
+                        if (vside * vside * 3 == Pv) ama10_vision_patch_to_dct(vis_in + (size_t)t2 * Pv, prev2_v, vside);
+                        else memcpy(prev2_v, vis_in + (size_t)t2 * Pv, (size_t)Pv * sizeof(float));
+                        p2vs = prev2_v;
+                    }
                     ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)t * D,
-                                      pvs, sample_v, m->cfg.flow_steps, &live_rng);
+                                      pvs, p2vs, sample_v, m->cfg.flow_steps, &live_rng);
                     if (vside * vside * 3 == Pv) ama10_vision_dct_to_patch(sample_v, recon_v, vside);
                     else memcpy(recon_v, sample_v, (size_t)Pv * sizeof(float));
                     double mse = 0.0;
@@ -209,18 +248,22 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
             AMA10BatchItem item;
             ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
                                           mod, toks, tgts, vis_in, vis_tgt, vis_has,
-                                          aud_in, aud_tgt, aud_has, &item);
+                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
             ama10_model_forward_backward(m, &item, recurrent_steps, 0, ama10_rng_u64(&live_rng) | 1ULL);
             int seen = 0;
             for (int t = 0; t < item.T && n_arec < 48; ++t) {
                 if (aud_has[t] && ++seen >= 2) {
-                    const float *pas = NULL;
+                    const float *pas = NULL, *p2as = NULL;
                     if (mod[t] == AMA10_MOD_AUDIO) {
                         ama10_dct1d_ortho(aud_in + (size_t)t * Pa, prev_a, Pa);
                         pas = prev_a;
                     }
+                    if (t >= 1 && mod[t] == AMA10_MOD_AUDIO && mod[t - 1] == AMA10_MOD_AUDIO) {
+                        ama10_dct1d_ortho(aud_in + (size_t)(t - 1) * Pa, prev2_a, Pa);
+                        p2as = prev2_a;
+                    }
                     ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)t * D,
-                                      pas, sample_a, m->cfg.flow_steps, &live_rng);
+                                      pas, p2as, sample_a, m->cfg.flow_steps, &live_rng);
                     ama10_idct1d_ortho(sample_a, recon_a, Pa);
                     double mse = 0.0, spow = 0.0;
                     const float *gt = aud_tgt + (size_t)t * Pa;
@@ -235,8 +278,42 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 }
             }
         }
+        for (int k = 0; k < 8 && n3_ids > 0 && n_3drec < 48; ++k) {
+            uint32_t rid = g3_ids[ama10_rng_u64(&live_rng) % n3_ids];
+            AMA10BatchItem item;
+            ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
+                                          mod, toks, tgts, vis_in, vis_tgt, vis_has,
+                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
+            ama10_model_forward_backward(m, &item, recurrent_steps, 0, ama10_rng_u64(&live_rng) | 1ULL);
+            int seen = 0;
+            for (int t = 0; t < item.T && n_3drec < 48; ++t) {
+                if (geo3d_has[t] && ++seen >= 2) {
+                    const float *p3s = NULL, *p23s = NULL;
+                    if (mod[t] == AMA10_MOD_3D) {
+                        if (n3d_pts * 6 == P3d) ama10_geo3d_patch_to_dct(geo3d_in + (size_t)t * P3d, prev_3d, n3d_pts);
+                        else memcpy(prev_3d, geo3d_in + (size_t)t * P3d, (size_t)P3d * sizeof(float));
+                        p3s = prev_3d;
+                    }
+                    if (t >= 1 && mod[t] == AMA10_MOD_3D && mod[t - 1] == AMA10_MOD_3D) {
+                        if (n3d_pts * 6 == P3d) ama10_geo3d_patch_to_dct(geo3d_in + (size_t)(t - 1) * P3d, prev2_3d, n3d_pts);
+                        else memcpy(prev2_3d, geo3d_in + (size_t)(t - 1) * P3d, (size_t)P3d * sizeof(float));
+                        p23s = prev2_3d;
+                    }
+                    ama10_flow_sample(&m->geo3d_flow, m->o_out_buf + (size_t)t * D,
+                                      p3s, p23s, sample_3d, m->cfg.flow_steps, &live_rng);
+                    if (n3d_pts * 6 == P3d) ama10_geo3d_dct_to_patch(sample_3d, recon_3d, n3d_pts);
+                    else memcpy(recon_3d, sample_3d, (size_t)P3d * sizeof(float));
+                    double mse = 0.0;
+                    const float *gt = geo3d_tgt + (size_t)t * P3d;
+                    for (int j = 0; j < P3d; ++j) { double d = (double)(recon_3d[j] - gt[j]); mse += d * d; }
+                    sum_3d_mse += mse / (double)P3d;
+                    n_3drec++;
+                }
+            }
+        }
         free(v_ids);
         free(a_ids);
+        free(g3_ids);
     }
 
     if (n_ce > 0) {
@@ -253,6 +330,9 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         double rm = sum_arec_mse / (double)n_arec;
         double sp = sum_asig_pow / (double)n_arec;
         rep.val_audio_snr_db = (float)(10.0 * log10((sp + 1e-8) / (rm + 1e-8)));
+    }
+    if (n_3drec > 0) {
+        rep.val_3d_psnr_db = (float)(10.0 * log10(4.0 / ((sum_3d_mse / (double)n_3drec) + 1e-8)));
     }
 
     /* 3. Non-Repeating Live Open-Ended Multilingual Generation (4 random prompts + 2 random val prefixes!) */
@@ -298,7 +378,7 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                                  recurrent_steps, m->cfg.flow_steps,
                                  ama10_rng_u64(&live_rng) | 1ULL, out_ppm_path);
         /* Compute generated visual signal std in pixel domain (checks non-collapsed dynamic range) */
-        ama10_flow_sample(&m->vis_flow, m->o_out_buf, NULL, sample_v, m->cfg.flow_steps, &live_rng);
+        ama10_flow_sample(&m->vis_flow, m->o_out_buf, NULL, NULL, sample_v, m->cfg.flow_steps, &live_rng);
         if (vside * vside * 3 == Pv) ama10_vision_dct_to_patch(sample_v, recon_v, vside);
         else memcpy(recon_v, sample_v, (size_t)Pv * sizeof(float));
         double mean = 0.0, var = 0.0;
@@ -311,14 +391,28 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         ama10_generate_audio_wav(m, LIVE_PROMPT_POOL[ap_idx], 24, 8000,
                                  recurrent_steps, m->cfg.flow_steps,
                                  ama10_rng_u64(&live_rng) | 1ULL, out_wav_path);
-        ama10_flow_sample(&m->aud_flow, m->o_out_buf, NULL, sample_a, m->cfg.flow_steps, &live_rng);
+        ama10_flow_sample(&m->aud_flow, m->o_out_buf, NULL, NULL, sample_a, m->cfg.flow_steps, &live_rng);
         ama10_idct1d_ortho(sample_a, recon_a, Pa);
         double sq = 0.0;
         for (int j = 0; j < Pa; ++j) sq += (double)recon_a[j] * (double)recon_a[j];
         rep.live_audio_rms = (float)sqrt(sq / (double)Pa);
     }
+    if (out_ply_path) {
+        int gp_idx = used_idx[2] >= 0 ? used_idx[2] : 2;
+        ama10_generate_3d_ply(m, LIVE_PROMPT_POOL[gp_idx], 16,
+                              recurrent_steps, m->cfg.flow_steps,
+                              ama10_rng_u64(&live_rng) | 1ULL, out_ply_path);
+        ama10_flow_sample(&m->geo3d_flow, m->o_out_buf, NULL, NULL, sample_3d, m->cfg.flow_steps, &live_rng);
+        if (n3d_pts * 6 == P3d) ama10_geo3d_dct_to_patch(sample_3d, recon_3d, n3d_pts);
+        else memcpy(recon_3d, sample_3d, (size_t)P3d * sizeof(float));
+        double mean = 0.0, var = 0.0;
+        for (int j = 0; j < P3d; ++j) mean += recon_3d[j];
+        mean /= (double)P3d;
+        for (int j = 0; j < P3d; ++j) { double d = recon_3d[j] - mean; var += d * d; }
+        rep.live_3d_std = (float)sqrt(var / (double)P3d);
+    }
 
-    /* 5. HARD BINARY RELEASE GATE: ALL criteria must pass before ANY model publication! */
+    /* 5. HARD BINARY RELEASE GATE: ALL criteria (Text + Vision + Audio + 3D) must pass! */
     rep.release_approved = (
         rep.role_isolation_delta > 1e-4f &&
         rep.eval_languages >= 20 &&
@@ -328,13 +422,17 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         rep.live_utf8_valid_rate >= 0.99f &&
         rep.val_vision_psnr_db >= 22.0f &&
         rep.val_audio_snr_db >= 12.0f &&
+        rep.val_3d_psnr_db >= 22.0f &&
         rep.chunker_healthy
     ) ? 1 : 0;
 
     free(mod); free(toks); free(tgts);
     free(vis_in); free(vis_tgt); free(vis_has);
     free(aud_in); free(aud_tgt); free(aud_has);
-    free(sample_v); free(sample_a); free(prev_v); free(prev_a); free(recon_v); free(recon_a);
+    free(geo3d_in); free(geo3d_tgt); free(geo3d_has);
+    free(sample_v); free(sample_a); free(sample_3d);
+    free(prev_v); free(prev2_v); free(prev_a); free(prev2_a); free(prev_3d); free(prev2_3d);
+    free(recon_v); free(recon_a); free(recon_3d);
     return rep;
 }
 
@@ -367,6 +465,8 @@ void ama10_print_audit_report(const AMA10AuditReport *rep) {
            rep->val_vision_psnr_db, rep->val_vision_psnr_db >= 22.0f ? "PASS" : "FAIL", rep->live_vision_std);
     printf("    Held-Out Audio Flow SNR    : %.2f dB  (Target >= 12)  [%s] (live rms=%.2f)\n",
            rep->val_audio_snr_db, rep->val_audio_snr_db >= 12.0f ? "PASS" : "FAIL", rep->live_audio_rms);
+    printf("    Held-Out 3D Geo Flow PSNR  : %.2f dB  (Target >= 22)  [%s] (live std=%.2f)\n",
+           rep->val_3d_psnr_db, rep->val_3d_psnr_db >= 22.0f ? "PASS" : "FAIL", rep->live_3d_std);
     printf("--------------------------------------------------------------------\n");
     printf("  HARD PUBLISH GATE VERDICT    : %s\n",
            rep->release_approved
@@ -405,6 +505,8 @@ int ama10_write_audit_markdown(const AMA10AuditReport *rep, const AMA10Model *m,
             rep->val_vision_psnr_db, rep->val_vision_psnr_db >= 22.0f ? "PASS" : "FAIL");
     fprintf(fp, "| Audio Flow SNR | %.2f dB | >= 12.0 dB | %s |\n",
             rep->val_audio_snr_db, rep->val_audio_snr_db >= 12.0f ? "PASS" : "FAIL");
+    fprintf(fp, "| 3D Geo Flow PSNR | %.2f dB | >= 22.0 dB | %s |\n",
+            rep->val_3d_psnr_db, rep->val_3d_psnr_db >= 22.0f ? "PASS" : "FAIL");
     fclose(fp);
     return 0;
 }

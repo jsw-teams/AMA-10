@@ -27,12 +27,14 @@ typedef struct {
     int hidden_dim;
     int use_qat, use_hadamard;
 
-    /* AMA-10 Original PSC-SRRF (Predictive Spectral Coding + Bounded Spectral Residual Rectified Flow):
-       Stage A: mu_hat = W_mu @ cond + W_skip @ prev_spec + b_mu  (Causal Parseval-MMSE LPC/2D predictor)
-       Stage B: r_hat  = MAX_RES * tanh(MLP([r_tau; cond + phi(tau)])) (strictly bounded detail residual) */
-    float *w_mu,   *dw_mu;   /* [in_dim, cond_dim]              */
-    float *w_skip, *dw_skip; /* [in_dim, in_dim] causal prev-frame spectral skip */
-    float *b_mu,   *db_mu;   /* [in_dim]                        */
+    /* AMA-10 Original 2nd-Order Multi-Neighbor PSC-SRRF (MN-PSC-SRRF):
+       Stage A: mu_hat = W_mu @ cond + W_skip @ prev1 + W_skip2 @ prev2 + b_mu
+                (2D Left+Top Intra-Predictor for Vision, AR(2) LPC for Audio, 2nd-Order Curvature for 3D)
+       Stage B: r_hat  = MAX_RES * tanh(MLP([r_tau; cond + phi(tau)])) (scale-matched residual ODE) */
+    float *w_mu,    *dw_mu;    /* [in_dim, cond_dim]              */
+    float *w_skip,  *dw_skip;  /* [in_dim, in_dim] 1st causal neighbor spectral skip */
+    float *w_skip2, *dw_skip2; /* [in_dim, in_dim] 2nd causal neighbor (2D top / AR2 / 3D curv) */
+    float *b_mu,    *db_mu;    /* [in_dim]                        */
     float *w1, *dw1;         /* [hidden_dim, in_dim + cond_dim] */
     float *b1, *db1;         /* [hidden_dim]                    */
     float *w2, *dw2;         /* [in_dim, hidden_dim]            */
@@ -48,28 +50,41 @@ typedef struct {
     float *embed_byte, *dembed_byte; /* [vocab_size, D] */
     float *embed_ng2,  *dembed_ng2;  /* [ngram2_buckets, D] 2-byte rolling hash table */
     float *embed_ng3,  *dembed_ng3;  /* [ngram3_buckets, D] 3-byte rolling hash table */
-    float *embed_mod,  *dembed_mod;  /* [3, D]          */
-    float *embed_role, *dembed_role; /* [4, D] non-spoofable structural role channel */
+    float *embed_mod,  *dembed_mod;  /* [AMA10_NUM_MODS, D] (TEXT/VISION/AUDIO/3D)    */
+    float *embed_role, *dembed_role; /* [4, D] non-spoofable structural role channel  */
     float *w_vis_in,   *dw_vis_in;   /* [D, P_v]        */
     float *b_vis_in,   *db_vis_in;   /* [D]             */
     float *w_aud_in,   *dw_aud_in;   /* [D, P_a]        */
     float *b_aud_in,   *db_aud_in;   /* [D]             */
+    float *w_3d_in,    *dw_3d_in;    /* [D, P_3d]       */
+    float *b_3d_in,    *db_3d_in;    /* [D]             */
 
-    /* H-Net/PS-DC Omni-Stream Dynamic Chunker & Recurrent DLRB Core */
+    /* Hierarchical Byte-Concept-Byte U-Net:
+       Byte-GDN Encoder (T) -> PS-DC+CSC Chunker (T->M) -> Deep 1:1 GDN:GQA Core (M)
+       -> EMA Dechunker (M->T) -> Byte-GDN Decoder (T) */
+    AMA10Core    byte_enc;
     AMA10Chunker chunker;
     AMA10Core    core;
+    AMA10Core    byte_dec;
 
-    /* Output heads + Label-Free Self-Supervised Latent Chunk JEPA Predictor */
-    float        *w_lm,   *dw_lm;   /* [vocab_size, D] AR byte head            */
-    float        *w_jepa, *dw_jepa; /* [D, D] Latent future-chunk JEPA head    */
-    AMA10FlowHead vis_flow;         /* Continuous Vision Rectified Flow head   */
-    AMA10FlowHead aud_flow;         /* Continuous Audio Rectified Flow head    */
+    /* Output heads + Multi-Horizon Byte Planning (MTP-3) + Latent Chunk JEPA + 4-Modal SR-RF */
+    float        *w_lm,   *dw_lm;   /* [vocab_size, D] AR byte head (t+1)          */
+    float        *w_mtp2, *dw_mtp2; /* [vocab_size, D] Multi-horizon byte head t+2 */
+    float        *w_mtp3, *dw_mtp3; /* [vocab_size, D] Multi-horizon byte head t+3 */
+    float        *w_jepa, *dw_jepa; /* [D, D] Latent future-chunk JEPA head        */
+    AMA10FlowHead vis_flow;         /* Continuous Vision PSC-SRRF head             */
+    AMA10FlowHead aud_flow;         /* Continuous Audio PSC-SRRF head              */
+    AMA10FlowHead geo3d_flow;       /* Continuous 3D Spatial-Spectral PSC-SRRF head*/
 
     /* Reusable training/inference caches */
+    AMA10CoreCache  byte_enc_cache;
     AMA10ChunkCache chunk_cache;
     AMA10CoreCache  core_cache;
+    AMA10CoreCache  byte_dec_cache;
     float          *x_in_buf;   /* [max_T, D] */
+    float          *x_benc_buf; /* [max_T, D] */
     float          *z_core_out; /* [max_T, D] */
+    float          *u_dec_buf;  /* [max_T, D] */
     float          *o_out_buf;  /* [max_T, D] */
     float          *logits_buf; /* [max_T, vocab_size] */
 } AMA10Model;
@@ -84,16 +99,21 @@ typedef struct {
     float         *vis_in;        /* [T * P_v] input vision patch at t              */
     float         *vis_target;    /* [T * P_v] target vision patch to generate at t */
     int           *vis_has_target;/* [T] 1 if flow loss applies at t                */
-    float         *aud_in;        /* [T * P_a] input audio frame at t               */
-    float         *aud_target;    /* [T * P_a] target audio frame to generate at t  */
-    int           *aud_has_target;/* [T] 1 if flow loss applies at t                */
+    float         *aud_in;          /* [T * P_a] input audio frame at t               */
+    float         *aud_target;      /* [T * P_a] target audio frame to generate at t  */
+    int           *aud_has_target;  /* [T] 1 if audio flow loss applies at t          */
+    float         *geo3d_in;        /* [T * P_3d] input 3D XYZRGB point-patch at t    */
+    float         *geo3d_target;    /* [T * P_3d] target 3D point-patch to generate   */
+    int           *geo3d_has_target;/* [T] 1 if 3D flow loss applies at t             */
 } AMA10BatchItem;
 
 typedef struct {
     float total_loss;
     float text_ce_loss;
+    float mtp_loss;
     float vision_flow_loss;
     float audio_flow_loss;
+    float geo3d_flow_loss;
     float jepa_loss;
     float chunk_ratio_loss;
     float actual_chunk_ratio;
@@ -114,13 +134,18 @@ void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_wo
 typedef struct {
     int max_B;
     int max_T;
+    AMA10CoreCache   byte_enc_cache;
     AMA10CoreCache   core_cache;
+    AMA10CoreCache   byte_dec_cache;
     AMA10ChunkCache *chunk_caches;
     float *x_in_cat;
+    float *x_benc_cat;
     float *vis_spec_cat;
     float *aud_spec_cat;
+    float *geo3d_spec_cat;
     float *z_chunk_cat;
     float *z_core_cat;
+    float *u_dec_cat;
     float *o_out_cat;
     float *logits_cat;
 } AMA10BatchWorkspace;
@@ -153,10 +178,10 @@ int  ama10_generate_text(AMA10Model *m, const char *prompt_utf8,
                          int max_new_bytes, float temperature,
                          int recurrent_steps, uint64_t seed);
 
-/* Generate continuous image patch or audio frame via Bounded PSC-SRRF ODE (prev_spec may be NULL at step 0) */
+/* Generate continuous image patch / audio frame / 3D patch via 2nd-Order MN-PSC-SRRF ODE */
 void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
-                       const float *prev_spec, float *out_sample,
-                       int steps, AMA10Rng *rng);
+                       const float *prev_spec, const float *prev2_spec,
+                       float *out_sample, int steps, AMA10Rng *rng);
 
 /* Condition on a text prompt and synthesize a multi-patch RGB image (saved as PPM) */
 int  ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
@@ -169,6 +194,11 @@ int  ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
                               int n_frames, int sample_rate,
                               int recurrent_steps, int flow_steps,
                               uint64_t seed, const char *wav_path);
+
+/* Condition on a text prompt and synthesize a 3D colored point cloud (ASCII .ply) */
+int  ama10_generate_3d_ply(AMA10Model *m, const char *prompt_utf8,
+                           int n_patches, int recurrent_steps, int flow_steps,
+                           uint64_t seed, const char *ply_path);
 
 /* Checkpoint persistence (.ama10 FP32 full checkpoint & .ama10q native 2-bit ternary edge export) */
 int  ama10_save_checkpoint(const AMA10Model *m, const char *path);

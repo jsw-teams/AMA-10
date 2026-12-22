@@ -52,6 +52,25 @@ int ama10_ocl_linear_backward_dx(float *dx, const float *dy, const float *w,
 int ama10_ocl_linear_backward_dw(float *dw, const float *dy, const float *x,
                                  int T, int in_dim, int out_dim);
 
+/* GPU-accelerated VRAM-Resident Ragged-Batched Gated DeltaNet Forward & Backward.
+   state_key identifies the layer cache slot (keeps S_t states 100% resident in RTX 4050 VRAM,
+   avoiding all PCIe traffic for S_t). Returns 0 if executed on GPU, non-zero for CPU fallback. */
+int ama10_ocl_gdn_batched_forward(const void *state_key,
+                                  const float *q_norm, const float *k_norm, const float *v,
+                                  const float *a_sig, const float *b_sig,
+                                  float *gdn_u, float *mix_out,
+                                  const int *M_list, const int *M_offsets,
+                                  int B, int M_total, int H, int hd);
+
+int ama10_ocl_gdn_batched_backward(const void *state_key,
+                                   const float *q_norm, const float *k_norm, const float *v,
+                                   const float *a_sig, const float *b_sig,
+                                   const float *gdn_u, const float *dmix_out,
+                                   float *dq_norm, float *dk_norm, float *dv,
+                                   float *da_pre, float *db_pre,
+                                   const int *M_list, const int *M_offsets,
+                                   int B, int M_total, int H, int hd);
+
 /* Self-test: validates RTX 4050 OpenCL SGEMM numerical parity vs CPU and reports GFLOP/s */
 int ama10_ocl_self_test(double *out_gflops, float *out_max_err);
 

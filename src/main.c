@@ -101,32 +101,37 @@ static void build_fallback_sample(int sample_id, const AMA10Config *cfg,
     item->mod = mod; item->role = NULL; item->tokens = toks; item->target_tokens = tgts;
     item->vis_in = vis_in; item->vis_target = vis_tgt; item->vis_has_target = vis_has;
     item->aud_in = aud_in; item->aud_target = aud_tgt; item->aud_has_target = aud_has;
+    item->geo3d_in = NULL; item->geo3d_target = NULL; item->geo3d_has_target = NULL;
 }
 
 typedef struct {
-    int   *mod, *role, *toks, *tgts, *vis_has, *aud_has;
-    float *vis_in, *vis_tgt, *aud_in, *aud_tgt;
+    int   *mod, *role, *toks, *tgts, *vis_has, *aud_has, *geo3d_has;
+    float *vis_in, *vis_tgt, *aud_in, *aud_tgt, *geo3d_in, *geo3d_tgt;
 } BatchScratch;
 
 static void scratch_alloc(BatchScratch *s, const AMA10Config *cfg) {
     int max_T = cfg->max_seq_len;
-    s->mod     = (int *)calloc((size_t)max_T, sizeof(int));
-    s->role    = (int *)calloc((size_t)max_T, sizeof(int));
-    s->toks    = (int *)calloc((size_t)max_T, sizeof(int));
-    s->tgts    = (int *)calloc((size_t)max_T, sizeof(int));
-    s->vis_has = (int *)calloc((size_t)max_T, sizeof(int));
-    s->aud_has = (int *)calloc((size_t)max_T, sizeof(int));
-    s->vis_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
-    s->vis_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
-    s->aud_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
-    s->aud_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
+    s->mod       = (int *)calloc((size_t)max_T, sizeof(int));
+    s->role      = (int *)calloc((size_t)max_T, sizeof(int));
+    s->toks      = (int *)calloc((size_t)max_T, sizeof(int));
+    s->tgts      = (int *)calloc((size_t)max_T, sizeof(int));
+    s->vis_has   = (int *)calloc((size_t)max_T, sizeof(int));
+    s->aud_has   = (int *)calloc((size_t)max_T, sizeof(int));
+    s->geo3d_has = (int *)calloc((size_t)max_T, sizeof(int));
+    s->vis_in    = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
+    s->vis_tgt   = ama10_alloc_f32((size_t)max_T * (size_t)cfg->vision_patch_dim);
+    s->aud_in    = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
+    s->aud_tgt   = ama10_alloc_f32((size_t)max_T * (size_t)cfg->audio_frame_dim);
+    s->geo3d_in  = ama10_alloc_f32((size_t)max_T * (size_t)cfg->geo3d_patch_dim);
+    s->geo3d_tgt = ama10_alloc_f32((size_t)max_T * (size_t)cfg->geo3d_patch_dim);
 }
 
 static void scratch_free(BatchScratch *s) {
     free(s->mod); free(s->role); free(s->toks); free(s->tgts);
-    free(s->vis_has); free(s->aud_has);
+    free(s->vis_has); free(s->aud_has); free(s->geo3d_has);
     free(s->vis_in); free(s->vis_tgt);
     free(s->aud_in); free(s->aud_tgt);
+    free(s->geo3d_in); free(s->geo3d_tgt);
 }
 
 /* Assign label-free Out-of-Band Structural Role Channel (50% RAW, 50% EXTERNAL->MODEL split at natural newline) */
@@ -203,6 +208,7 @@ int main(int argc, char **argv) {
     const char *prompt = "AMA-10:";
     const char *ppm_path = NULL;
     const char *wav_path = NULL;
+    const char *ply_path = NULL;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = parse_preset(argv[++i]);
@@ -229,6 +235,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_path = argv[++i];
         else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) wav_path = argv[++i];
+        else if (strcmp(argv[i], "--ply") == 0 && i + 1 < argc) ply_path = argv[++i];
     }
 
     if (batch_size < 1) batch_size = 1;
@@ -283,8 +290,8 @@ int main(int argc, char **argv) {
         if (data_path) {
             if (ama10_dataset_load(&ds, data_path) == 0 && ds.n_records > 0) {
                 has_ds = 1;
-                printf("[Data] Loaded %u omni records (%u languages, Pv=%u, Pa=%u) <- %s\n",
-                       ds.n_records, ds.n_languages, ds.vision_patch_dim, ds.audio_frame_dim, data_path);
+                printf("[Data] Loaded %u omni records (%u languages, Pv=%u, Pa=%u, P3d=%u) <- %s\n",
+                       ds.n_records, ds.n_languages, ds.vision_patch_dim, ds.audio_frame_dim, ds.geo3d_patch_dim, data_path);
             } else {
                 fprintf(stderr, "[Error] Failed to load dataset shard: %s\n", data_path);
                 return 1;
@@ -332,7 +339,9 @@ int main(int argc, char **argv) {
             ama10_worker_init(&workers[w], &m);
             if (use_batched_gpu) {
                 /* Batched GPU mode uses shared batch_ws caches; free unused per-worker caches */
+                ama10_core_cache_free(&workers[w].byte_enc_cache);
                 ama10_core_cache_free(&workers[w].core_cache);
+                ama10_core_cache_free(&workers[w].byte_dec_cache);
                 ama10_chunk_cache_free(&workers[w].chunk_cache);
             }
         }
@@ -385,7 +394,7 @@ int main(int argc, char **argv) {
                     : (uint32_t)((s - 1) * batch_size + b);
             }
 
-            double avg_tot = 0.0, avg_txt = 0.0, avg_vis = 0.0, avg_aud = 0.0, avg_jepa = 0.0, avg_rat = 0.0;
+            double avg_tot = 0.0, avg_txt = 0.0, avg_mtp = 0.0, avg_vis = 0.0, avg_aud = 0.0, avg_3d = 0.0, avg_jepa = 0.0, avg_rat = 0.0;
             int sum_T = 0, sum_M = 0;
 
             if (use_batched_gpu) {
@@ -395,7 +404,8 @@ int main(int argc, char **argv) {
                         ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
                                                       sc->mod, sc->toks, sc->tgts,
                                                       sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                                      sc->aud_in, sc->aud_tgt, sc->aud_has, &batch_items[b]);
+                                                      sc->aud_in, sc->aud_tgt, sc->aud_has,
+                                                      sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &batch_items[b]);
                         assign_labelfree_role_channel(&batch_items[b], sc->role, batch_ids[b]);
                     } else {
                         build_fallback_sample((int)batch_ids[b], &m.cfg,
@@ -406,25 +416,37 @@ int main(int argc, char **argv) {
                     batch_fseeds[b] = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
                 }
                 int cnt_v = 0, cnt_a = 0;
+#ifdef AMA10_USE_OPENMP
+                double pt0 = omp_get_wtime();
+#endif
                 AMA10LossReport br = ama10_model_batch_forward_backward(
                     &m, &batch_ws, workers, n_threads, batch_items, batch_size,
                     m.cfg.recurrent_steps, 1, batch_fseeds, &cnt_v, &cnt_a, &sum_T, &sum_M);
+#ifdef AMA10_USE_OPENMP
+                double pt1 = omp_get_wtime();
+                if (getenv("AMA10_PROFILE")) {
+                    printf("    [PROF step %d] batch_fb=%.1f ms\n", s, (pt1 - pt0) * 1000.0);
+                    fflush(stdout);
+                }
+#endif
                 avg_tot  = br.total_loss;
                 avg_txt  = br.text_ce_loss;
+                avg_mtp  = br.mtp_loss;
                 avg_jepa = br.jepa_loss;
                 avg_vis  = br.vision_flow_loss;
                 avg_aud  = br.audio_flow_loss;
+                avg_3d   = br.geo3d_flow_loss;
                 avg_rat  = br.actual_chunk_ratio;
             } else {
                 for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
 
-                double sum_tot = 0.0, sum_txt = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
-                int cnt_vis = 0, cnt_aud = 0;
+                double sum_tot = 0.0, sum_txt = 0.0, sum_mtp = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_3d = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
+                int cnt_vis = 0, cnt_aud = 0, cnt_3d = 0;
 
                 int b;
 #ifdef AMA10_USE_OPENMP
                 #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
-                    reduction(+:sum_tot,sum_txt,sum_vis,sum_aud,sum_jepa,sum_rat,cnt_vis,cnt_aud,sum_T,sum_M)
+                    reduction(+:sum_tot,sum_txt,sum_mtp,sum_vis,sum_aud,sum_3d,sum_jepa,sum_rat,cnt_vis,cnt_aud,cnt_3d,sum_T,sum_M)
 #endif
                 for (b = 0; b < batch_size; ++b) {
                     int tid = 0;
@@ -437,7 +459,8 @@ int main(int argc, char **argv) {
                         ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
                                                       sc->mod, sc->toks, sc->tgts,
                                                       sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                                      sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                                                      sc->aud_in, sc->aud_tgt, sc->aud_has,
+                                                      sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &item);
                         assign_labelfree_role_channel(&item, sc->role, batch_ids[b]);
                     } else {
                         build_fallback_sample((int)batch_ids[b], &m.cfg,
@@ -449,9 +472,11 @@ int main(int argc, char **argv) {
                     AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
                     sum_tot  += r.total_loss;
                     sum_txt  += r.text_ce_loss;
+                    sum_mtp  += r.mtp_loss;
                     sum_jepa += r.jepa_loss;
                     if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
                     if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
+                    if (r.geo3d_flow_loss  > 0.0f) { sum_3d  += r.geo3d_flow_loss;  cnt_3d++;  }
                     sum_rat += r.actual_chunk_ratio;
                     sum_T   += item.T;
                     sum_M   += r.n_chunks;
@@ -460,9 +485,11 @@ int main(int argc, char **argv) {
                 ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
                 avg_tot  = sum_tot / batch_size;
                 avg_txt  = sum_txt / batch_size;
+                avg_mtp  = sum_mtp / batch_size;
                 avg_jepa = sum_jepa / batch_size;
                 avg_vis  = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
                 avg_aud  = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
+                avg_3d   = cnt_3d  > 0 ? sum_3d  / cnt_3d  : 0.0;
                 avg_rat  = sum_rat / batch_size;
             }
 
@@ -472,12 +499,22 @@ int main(int argc, char **argv) {
                 float prog = (float)(s - warmup) / (float)(steps - warmup > 1 ? steps - warmup : 1);
                 lr_scale = 0.08f + 0.92f * 0.5f * (1.0f + cosf(3.14159265f * prog));
             }
+#ifdef AMA10_USE_OPENMP
+            double po0 = omp_get_wtime();
+#endif
             float gnorm = ama10_optim_step(&opt, &m.params, lr_scale);
+#ifdef AMA10_USE_OPENMP
+            double po1 = omp_get_wtime();
+            if (getenv("AMA10_PROFILE")) {
+                printf("    [PROF step %d] optim=%.1f ms\n", s, (po1 - po0) * 1000.0);
+                fflush(stdout);
+            }
+#endif
 
             if (s == 1 || s % log_every == 0 || s == steps) {
                 double avg_bpb = avg_txt / 0.69314718;
-                printf("  step %4d/%d | tot=%.3f txt=%.3f (BPB=%.2f) jepa=%.3f vis=%.4f aud=%.4f rat=%.2f [%d/%d] | gn=%.2f\n",
-                       s, steps, avg_tot, avg_txt, avg_bpb, avg_jepa, avg_vis, avg_aud,
+                printf("  step %4d/%d | tot=%.3f txt=%.3f (BPB=%.2f) mtp=%.2f jepa=%.2f vis=%.3f aud=%.3f 3d=%.3f rat=%.2f [%d/%d] | gn=%.2f\n",
+                       s, steps, avg_tot, avg_txt, avg_bpb, avg_mtp, avg_jepa, avg_vis, avg_aud, avg_3d,
                        avg_rat, sum_M / batch_size, sum_T / batch_size, gnorm);
                 fflush(stdout);
             }
@@ -606,7 +643,7 @@ int main(int argc, char **argv) {
         }
         int run_depth = depth > 0 ? depth : m.cfg.recurrent_steps;
         AMA10AuditReport rep = ama10_run_live_multimodal_gate(
-            &m, has_val ? &val_ds : NULL, 128, run_depth, 0, ppm_path, wav_path);
+            &m, has_val ? &val_ds : NULL, 128, run_depth, 0, ppm_path, wav_path, ply_path);
         ama10_print_audit_report(&rep);
         if (report_path) {
             if (ama10_write_audit_markdown(&rep, &m, report_path) == 0) {
@@ -661,6 +698,12 @@ int main(int argc, char **argv) {
             if (ama10_generate_audio_wav(&m, prompt, 16, 8000,
                                          run_depth, m.cfg.flow_steps, 888ULL, wav_path) == 0) {
                 printf("[Audio Out] Synthesized Rectified-Flow PCM audio -> %s\n", wav_path);
+            }
+        }
+        if (ply_path) {
+            if (ama10_generate_3d_ply(&m, prompt, 16,
+                                      run_depth, m.cfg.flow_steps, 999ULL, ply_path) == 0) {
+                printf("[3D Out] Synthesized PSC-SRRF 3D point cloud -> %s\n", ply_path);
             }
         }
         ama10_model_free(&m);

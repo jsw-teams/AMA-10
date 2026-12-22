@@ -46,7 +46,7 @@ void ama10_chunker_init(AMA10Chunker *ch, const AMA10Config *cfg,
         ch->b_pred   = ama10_param_register(params, ch->D, 1, 0, "psdc.b_pred",   rng, 0.0f,  0);
         ch->gamma_s  = ama10_param_register(params, 1,     1, 0, "psdc.gamma_s",  rng, 0.0f,  0);
         ch->gamma_c  = ama10_param_register(params, 1,     1, 0, "psdc.gamma_c",  rng, 0.0f,  0);
-        ch->beta_mod = ama10_param_register(params, 3,     1, 0, "psdc.beta_mod", rng, 0.0f,  0);
+        ch->beta_mod = ama10_param_register(params, AMA10_NUM_MODS, 1, 0, "psdc.beta_mod", rng, 0.0f, 0);
         ch->w_sgate    = ama10_param_register(params, ch->D, 1, 0, "psdc.w_sgate",    rng, 0.05f, 0);
         ch->b_sgate    = ama10_param_register(params, ch->D, 1, 0, "psdc.b_sgate",    rng, 0.0f,  0);
         ch->alpha_pool = ama10_param_register(params, 1,     1, 0, "psdc.alpha_pool", rng, 0.0f,  0);
@@ -57,6 +57,7 @@ void ama10_chunker_init(AMA10Chunker *ch, const AMA10Config *cfg,
         ch->beta_mod[0]   =  0.25f; /* text bytes (high fidelity for exact copying) */
         ch->beta_mod[1]   =  0.75f; /* vision patches */
         ch->beta_mod[2]   =  0.75f; /* audio frames */
+        ch->beta_mod[3]   =  0.75f; /* 3D spatial-spectral patches */
         ch->alpha_pool[0] =  0.50f; /* lossless segment-summary pooling */
         for (int d = 0; d < ch->D; ++d) ch->b_sgate[d] = -1.5f;
 
@@ -131,7 +132,7 @@ int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
                          const float *x_in, const int *mod, int T) {
     int D = ch->D;
     cache->T = T;
-    for (int t = 0; t < T; ++t) cache->mod[t] = (mod ? (mod[t] % 3) : 0);
+    for (int t = 0; t < T; ++t) cache->mod[t] = (mod ? (mod[t] % AMA10_NUM_MODS) : 0);
 
     /* 1. Multi-Scale Dilated Causal Depthwise Conv1D (t, t-1, t-2, t-3, t-5, t-8) + SiLU + Residual
           Spans 9 raw bytes (3 full CJK codepoints or a complete English word) for crisp byte-level syntax */

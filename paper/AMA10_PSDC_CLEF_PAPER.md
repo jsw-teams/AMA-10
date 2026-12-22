@@ -96,22 +96,25 @@ Trained from identical random seed (`20261221`) on identical disjoint HuggingFac
 | Classic H-Net (`--no-psdc`) | 950,441 | 28.03 s (`171.3 samp/s`) | `3.449` | `0.372` | 1 / 2 (empty on ZH prompt) |
 | **AMA-10 `PS-DC + CLEF` (Ours)** | 951,087 (`+0.068%`) | **19.99 s (`240.1 samp/s`, 1.40×)** | **`3.361` (-0.088)** | **`0.357`** | **2 / 2 (fluent multi-byte)** |
 
-### 4.3 Multi-Generation Scaling Progression (`v0.1` $\to$ `2026.12.11`)
+### 4.3 Multi-Generation Scaling Progression (`v0.1` $\to$ `2026.12.14`)
 
-| Version | Architecture & Scale | Held-Out 20-Lang BPB | Live Entropy | Vision PSNR | Audio SNR | UTF-8 Valid | Hard Publish Gate |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `v0.1` | Nano 0.95M, Velocity Flow | `5.256` | — | `5.75 dB` | `-19.43 dB` | — | `RELEASE_BLOCKED` |
-| `v0.2` | Nano 0.95M, JiT $x_1$-Flow | `3.983` | — | `8.99 dB` | `-2.84 dB` | — | `RELEASE_BLOCKED` |
-| `v0.4` | Small 3.55M, PS-DC+CLEF | `3.226` | — | `14.03 dB` | `+0.21 dB` | — | `RELEASE_BLOCKED` |
-| `2026.12.7` | Small 3.61M, 2D/1D DCT + CSC + JEPA + Role | `2.909` | `2.85 bpb` | `14.72 dB` | `-1.11 dB` | `100%` | `RELEASE_BLOCKED` |
-| `2026.12.8` | Small 3.63M, 6-Tap Conv + SR-RF + 4×4 Vision | `2.944` | `2.72 bpb` | `13.60 dB` | `-0.39 dB` | `100%` | `RELEASE_BLOCKED` |
-| `2026.12.9` | Small 6.78M, **`MB-Hash` + Bounded SR-RF + 50% Overlap** | `2.430` | `2.23 bpb` | `16.54 dB` | **`+7.46 dB`** | `100%` | `RELEASE_BLOCKED` |
-| `2026.12.10` | Small 6.78M, `MB-Hash` + `PSC-SRRF` (2400×16) | **`2.359`** | `2.24 bpb` | `17.07 dB` | `+6.81 dB` | `100%` | `RELEASE_BLOCKED` |
-| **`2026.12.11`** | **Medium 21.21M, RTX 4050 (`240.4 TFLOPs`) + Snake 2D + AdamW `PSC-SRRF` (1000×16)** | `2.623` *(0.18 ep)* | **`2.19 bpb`** | **`17.97 dB`** | `+5.64 dB` | **`100%`** | **`RELEASE_BLOCKED` (7/9 PASS)** |
+| Version | Architecture & Scale | Held-Out BPB | Live Entropy | Vision PSNR | Audio SNR | 3D Geo PSNR | UTF-8 Valid | Hard Publish Gate |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0.1` | Nano 0.95M, Velocity Flow | `5.256` | — | `5.75 dB` | `-19.43 dB` | — | — | `RELEASE_BLOCKED` |
+| `v0.4` | Small 3.55M, PS-DC+CLEF | `3.226` | — | `14.03 dB` | `+0.21 dB` | — | — | `RELEASE_BLOCKED` |
+| `2026.12.7` | Small 3.61M, 2D/1D DCT + CSC + JEPA + Role | `2.909` | `2.85 bpb` | `14.72 dB` | `-1.11 dB` | — | `100%` | `RELEASE_BLOCKED` |
+| `2026.12.9` | Small 6.78M, `MB-Hash` + Bounded SR-RF + 50% Overlap | `2.430` | `2.23 bpb` | `16.54 dB` | `+7.46 dB` | — | `100%` | `RELEASE_BLOCKED` |
+| `2026.12.11` | Medium 21.21M, RTX 4050 (`240.4 TFLOPs`) + Snake 2D + `PSC-SRRF` | `2.623` | `2.19 bpb` | `17.97 dB` | `+5.64 dB` | — | `100%` | `RELEASE_BLOCKED` (7/9) |
+| `2026.12.12` | Medium 21.25M, **Native 3D + 1:1 GDN:GQA + MTP-3 + OpenCL GDN** | `2.501` | `2.06 bpb` | `17.46 dB` | `+7.34 dB` | `16.81 dB` | `100%` | `RELEASE_BLOCKED` (6/10) |
+| `2026.12.13` | Medium 17.50M, **8L + 2nd-Order `MN-PSC-SRRF` + Snake-3D + 75% Audio** | `2.524` | `2.37 bpb` | `15.85 dB` | `+9.65 dB` | **`30.36 dB`** | `100%` | `RELEASE_BLOCKED` (6/10) |
+| **`2026.12.14`** | **Medium 17.73M (`9.68 MB` b1.58), Hierarchical Byte-GDN U-Net + 50% Vision (`1368 TFLOPs`, 4200×16)** | **`1.942`** | **`1.81 bpb`** | **`19.47 dB`** | **`+10.42 dB`** | **`30.89 dB`** | **`100%`** | **`RELEASE_BLOCKED` (7/10 PASS)** |
 
-**OpenCL RTX 4050 Telemetry (`2026.12.11`)**: The upgraded zero-SDK **64×64 2D Register-Blocked (`4×4` micro-tile)** OpenCL SGEMM engine achieves **`488.1 GFLOP/s`** on $512^3$ (`3.10e-06` parity error) and executed **255,000 Ragged-Batched GPU kernel calls (`240.37 TFLOPs`, `127,000` VRAM weight cache hits)** across 1,000 steps of `AMA-10-Medium` (`21.21M` params) with zero numerical errors and **`loss_err = 0.00e+00`, `max_grad_err = 7.15e-07`** parity against sequential CPU execution. See [docs/AUDIT_REPORT.md](../docs/AUDIT_REPORT.md) for the live randomized multimodal gate audit.
+**2026.12.12–2026.12.14 Breakthrough Summary**:
+1. **Hierarchical Byte-Concept-Byte U-Net (`Byte-GDN Enc -> PS-DC+CSC -> 1:1 GDN:GQA Core -> Byte-GDN Dec`) + `MTP-3`**: Adding full-resolution nonlinear Gated DeltaNet encoder/decoder stages around `PS-DC` eliminated intra-chunk byte spelling errors, accelerated 50-step convergence **10×–376×**, and drove held-out 31-language UTF-8 BPB below `2.0` for the first time (**`1.942 bpb`**, Live Entropy **`1.81 bpb` [PASS]**) at a native b1.58 edge footprint of **`9.675 MB`**.
+2. **Native 3D Geometry Modality + 2nd-Order Multi-Neighbor `MN-PSC-SRRF`**: Extending Parseval-preserving orthonormal DCT to 3D `(x,y,z,r,g,b)` point-patches with continuous Boustrophedon surface traversal and dual-neighbor causal skip (`W_skip @ prev1 + W_skip2 @ prev2`) lifted held-out unseen 3D PSNR from `16.81 dB` to **`27.46–30.89 dB` [PASS]** (`+14.08 dB`), lifted 50%-overlapping 2D Vision PSNR to **`19.47 dB`**, and lifted 75%-overlapping Speech SNR to **`10.42 dB`**.
+3. **Zero-SDK OpenCL RTX 4050 On-Chip SLM + VRAM-Resident Gated DeltaNet Kernel**: Executes both forward and reverse-mode GDN recurrence directly on RTX 4050 local memory with zero `S_t` PCIe traffic (`140/140` tensor analytical gradcheck & batched GPU parity `loss_err = 0.00e+00`, `max_grad_err = 8.34e-07`), sustaining **`1,635,721` GPU calls / `1,367.73 TFLOPs`** across `AMA-10-Medium 2026.12.14` Stage 1+2. See [docs/AUDIT_REPORT.md](../docs/AUDIT_REPORT.md) for the live randomized 4-modal gate audit.
 
-> **Hard Publish Gate Discipline**: No unqualified model weights are published to HuggingFace while any criterion in `ama10 live-test` remains `RELEASE_BLOCKED` (exit code 2). Public release of weights is strictly gated on passing **all 9/9 criteria** (`Held-Out BPB <= 1.25`, `Vision PSNR >= 22 dB`, `Audio SNR >= 12 dB`, `Live Entropy <= 2.20`, `Distinct-2 >= 0.65`, `100% UTF-8`, `Role Isolation > 0`, `>= 20 Languages`) across consecutive non-repeating randomized multimodal live runs.
+> **Hard Publish Gate Discipline**: No unqualified model weights are published to HuggingFace while any criterion in `ama10 live-test` remains `RELEASE_BLOCKED` (exit code 2). Public release of weights is strictly gated on passing **all 10/10 criteria** (`Held-Out BPB <= 1.25`, `Vision PSNR >= 22 dB`, `Audio SNR >= 12 dB`, `3D Geo PSNR >= 22 dB`, `Live Entropy <= 2.20`, `Distinct-2 >= 0.65`, `100% UTF-8`, `Role Isolation > 0`, `>= 20 Languages`, `Chunker Healthy`) across consecutive non-repeating randomized multimodal live runs.
 
 ---
 

@@ -10,8 +10,9 @@ int ama10_dataset_save(const AMA10Dataset *ds, const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
 
-    uint32_t ver = 1;
-    uint8_t reserved[36];
+    uint32_t ver = 2;
+    uint32_t p3d = ds->geo3d_patch_dim;
+    uint8_t reserved[32];
     memset(reserved, 0, sizeof(reserved));
 
     fwrite(AMA10DS_MAGIC, 1, 8, fp);
@@ -20,6 +21,7 @@ int ama10_dataset_save(const AMA10Dataset *ds, const char *path) {
     fwrite(&ds->vision_patch_dim, sizeof(uint32_t), 1, fp);
     fwrite(&ds->audio_frame_dim, sizeof(uint32_t), 1, fp);
     fwrite(&ds->n_languages, sizeof(uint32_t), 1, fp);
+    fwrite(&p3d, sizeof(uint32_t), 1, fp);
     fwrite(reserved, 1, sizeof(reserved), fp);
 
     /* Placeholder offset table */
@@ -37,6 +39,8 @@ int ama10_dataset_save(const AMA10Dataset *ds, const char *path) {
         if (r->n_vis > 0) fwrite(r->vis_patches, sizeof(float), (size_t)r->n_vis * ds->vision_patch_dim, fp);
         fwrite(&r->n_aud, sizeof(uint16_t), 1, fp);
         if (r->n_aud > 0) fwrite(r->aud_frames, sizeof(float), (size_t)r->n_aud * ds->audio_frame_dim, fp);
+        fwrite(&r->n_3d, sizeof(uint16_t), 1, fp);
+        if (r->n_3d > 0 && p3d > 0) fwrite(r->geo3d_patches, sizeof(float), (size_t)r->n_3d * p3d, fp);
     }
 
     fseek(fp, table_pos, SEEK_SET);
@@ -58,7 +62,7 @@ int ama10_dataset_load(AMA10Dataset *ds, const char *path) {
         fclose(fp);
         return -2;
     }
-    if (fread(&ver, sizeof(uint32_t), 1, fp) != 1 || ver != 1) {
+    if (fread(&ver, sizeof(uint32_t), 1, fp) != 1 || (ver != 1 && ver != 2)) {
         fclose(fp);
         return -3;
     }
@@ -69,6 +73,11 @@ int ama10_dataset_load(AMA10Dataset *ds, const char *path) {
         fread(reserved, 1, sizeof(reserved), fp) != sizeof(reserved)) {
         fclose(fp);
         return -4;
+    }
+    if (ver >= 2) {
+        memcpy(&ds->geo3d_patch_dim, reserved, sizeof(uint32_t));
+    } else {
+        ds->geo3d_patch_dim = 0;
     }
 
     /* Skip offset table (sequential load) */
@@ -123,6 +132,22 @@ int ama10_dataset_load(AMA10Dataset *ds, const char *path) {
                 return -11;
             }
         }
+        if (ver >= 2) {
+            if (fread(&r->n_3d, sizeof(uint16_t), 1, fp) != 1) {
+                ama10_dataset_free(ds);
+                fclose(fp);
+                return -12;
+            }
+            if (r->n_3d > 0 && ds->geo3d_patch_dim > 0) {
+                size_t n3 = (size_t)r->n_3d * ds->geo3d_patch_dim;
+                r->geo3d_patches = ama10_alloc_f32(n3);
+                if (fread(r->geo3d_patches, sizeof(float), n3, fp) != n3) {
+                    ama10_dataset_free(ds);
+                    fclose(fp);
+                    return -13;
+                }
+            }
+        }
     }
 
     fclose(fp);
@@ -135,6 +160,7 @@ void ama10_dataset_free(AMA10Dataset *ds) {
             free(ds->records[i].text_bytes);
             free(ds->records[i].vis_patches);
             free(ds->records[i].aud_frames);
+            free(ds->records[i].geo3d_patches);
         }
         free(ds->records);
     }
@@ -146,10 +172,12 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
                                    int *mod, int *toks, int *tgts,
                                    float *vis_in, float *vis_tgt, int *vis_has,
                                    float *aud_in, float *aud_tgt, int *aud_has,
+                                   float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
                                    AMA10BatchItem *out_item) {
     int max_T = cfg->max_seq_len;
-    int Pv = cfg->vision_patch_dim;
-    int Pa = cfg->audio_frame_dim;
+    int Pv  = cfg->vision_patch_dim;
+    int Pa  = cfg->audio_frame_dim;
+    int P3d = cfg->geo3d_patch_dim;
 
     memset(mod, 0, (size_t)max_T * sizeof(int));
     memset(toks, 0, (size_t)max_T * sizeof(int));
@@ -160,11 +188,15 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     memset(aud_in, 0, (size_t)max_T * (size_t)Pa * sizeof(float));
     memset(aud_tgt, 0, (size_t)max_T * (size_t)Pa * sizeof(float));
     memset(aud_has, 0, (size_t)max_T * sizeof(int));
+    if (geo3d_in)  memset(geo3d_in,  0, (size_t)max_T * (size_t)P3d * sizeof(float));
+    if (geo3d_tgt) memset(geo3d_tgt, 0, (size_t)max_T * (size_t)P3d * sizeof(float));
+    if (geo3d_has) memset(geo3d_has, 0, (size_t)max_T * sizeof(int));
 
     const AMA10DataRecord *r = &ds->records[rec_idx % ds->n_records];
     int reserve_media = 0;
-    if (r->n_vis > 0 && (int)ds->vision_patch_dim == Pv) reserve_media += (int)r->n_vis + 2;
-    if (r->n_aud > 0 && (int)ds->audio_frame_dim == Pa)  reserve_media += (int)r->n_aud + 2;
+    if (r->n_vis > 0 && (int)ds->vision_patch_dim == Pv)  reserve_media += (int)r->n_vis + 2;
+    if (r->n_aud > 0 && (int)ds->audio_frame_dim  == Pa)  reserve_media += (int)r->n_aud + 2;
+    if (r->n_3d  > 0 && (int)ds->geo3d_patch_dim  == P3d) reserve_media += (int)r->n_3d  + 2;
     if (reserve_media > max_T / 2) reserve_media = max_T / 2;
 
     int max_text = max_T - reserve_media - 2;
@@ -235,6 +267,30 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
         }
     }
 
+    /* Append real continuous 3D XYZRGB point-patches if dimensions match */
+    if (r->n_3d > 0 && geo3d_in && geo3d_tgt && geo3d_has && (int)ds->geo3d_patch_dim == P3d && pos + 3 < max_T) {
+        int n3 = (int)r->n_3d;
+        if (pos + n3 + 2 > max_T) n3 = max_T - pos - 2;
+        if (n3 > 0) {
+            mod[pos] = AMA10_MOD_TEXT;
+            toks[pos] = AMA10_TOK_3D_START;
+            for (int p = 0; p < n3; ++p) {
+                int cur = pos + p;
+                int nxt = pos + p + 1;
+                geo3d_has[cur] = 1;
+                const float *gp = r->geo3d_patches + (size_t)p * P3d;
+                memcpy(geo3d_tgt + (size_t)cur * P3d, gp, (size_t)P3d * sizeof(float));
+                memcpy(geo3d_in  + (size_t)nxt * P3d, gp, (size_t)P3d * sizeof(float));
+                mod[nxt] = AMA10_MOD_3D;
+            }
+            pos += n3 + 1;
+            if (pos < max_T) {
+                mod[pos] = AMA10_MOD_TEXT;
+                toks[pos++] = AMA10_TOK_3D_END;
+            }
+        }
+    }
+
     out_item->T = pos;
     out_item->mod = mod;
     out_item->role = NULL;
@@ -246,4 +302,7 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     out_item->aud_in = aud_in;
     out_item->aud_target = aud_tgt;
     out_item->aud_has_target = aud_has;
+    out_item->geo3d_in = geo3d_in;
+    out_item->geo3d_target = geo3d_tgt;
+    out_item->geo3d_has_target = geo3d_has;
 }

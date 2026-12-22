@@ -84,6 +84,33 @@ void ama10_vision_dct_to_patch(const float *dct_in, float *rgb_out, int S) {
     if (use_heap) { free(mid); free(c_in); free(c_out); free(r_out); }
 }
 
+void ama10_geo3d_patch_to_dct(const float *pts_xyzrgb, float *dct_out, int n_pts) {
+    /* Separable orthonormal 1D DCT across Morton-ordered 3D points for each of 6 channels (x,y,z,r,g,b) */
+    float tmp_in[64], tmp_out[64];
+    int use_heap = (n_pts > 64);
+    float *cin  = use_heap ? (float *)malloc((size_t)n_pts * sizeof(float)) : tmp_in;
+    float *cout = use_heap ? (float *)malloc((size_t)n_pts * sizeof(float)) : tmp_out;
+    for (int ch = 0; ch < 6; ++ch) {
+        for (int p = 0; p < n_pts; ++p) cin[p] = pts_xyzrgb[p * 6 + ch];
+        ama10_dct1d_ortho(cin, cout, n_pts);
+        for (int p = 0; p < n_pts; ++p) dct_out[p * 6 + ch] = cout[p];
+    }
+    if (use_heap) { free(cin); free(cout); }
+}
+
+void ama10_geo3d_dct_to_patch(const float *dct_in, float *pts_xyzrgb, int n_pts) {
+    float tmp_in[64], tmp_out[64];
+    int use_heap = (n_pts > 64);
+    float *cin  = use_heap ? (float *)malloc((size_t)n_pts * sizeof(float)) : tmp_in;
+    float *cout = use_heap ? (float *)malloc((size_t)n_pts * sizeof(float)) : tmp_out;
+    for (int ch = 0; ch < 6; ++ch) {
+        for (int p = 0; p < n_pts; ++p) cin[p] = dct_in[p * 6 + ch];
+        ama10_idct1d_ortho(cin, cout, n_pts);
+        for (int p = 0; p < n_pts; ++p) pts_xyzrgb[p * 6 + ch] = cout[p];
+    }
+    if (use_heap) { free(cin); free(cout); }
+}
+
 /* Smooth invertible compression: bounded = tanh(dct / gain), inverse = gain * atanh(clamp(bounded)) */
 void ama10_spectral_compress(const float *dct_in, float *bounded_out, int dim, float gain) {
     float inv_g = 1.0f / (gain > 1e-4f ? gain : 1.0f);

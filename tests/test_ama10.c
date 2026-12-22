@@ -129,29 +129,34 @@ static void test_end_to_end_gradcheck(void) {
     cfg.recurrent_steps = 2; /* Test multi-loop BPTT! */
     cfg.vision_patch_dim = 12;
     cfg.audio_frame_dim = 8;
+    cfg.geo3d_patch_dim = 12; /* 2 Morton-ordered 3D XYZRGB points */
     cfg.flow_hidden_dim = 24;
     cfg.max_seq_len = 32;
     cfg.use_qat_ternary = 0;
     cfg.use_hadamard_quest = 0;
     cfg.jepa_loss_weight = 0.0f; /* Stop-grad JEPA checked separately below */
+    cfg.mtp_loss_weight = 0.30f; /* Verify Multi-Horizon Byte Planning (MTP-3) exact grads! */
     cfg.seed = 7777ULL;
 
     AMA10Model m;
     ama10_model_init(&m, &cfg);
 
-    /* Construct an interleaved 9-step Text + Vision + Audio sequence with Out-of-Band Role Channel */
-    int T = 9;
-    int mod[9]     = { 0, 0, 0, 1, 1, 0, 2, 2, 0 };
-    int role[9]    = { 1, 1, 1, 1, 1, 2, 2, 2, 2 };
-    int toks[9]    = { AMA10_TOK_BOS, 'A', 'M', 0, 0, AMA10_TOK_AUD_START, 0, 0, AMA10_TOK_EOS };
-    int tgts[9]    = { 'A', 'M', AMA10_TOK_IMG_START, -1, -1, -1, -1, -1, -1 };
-    int vis_has[9] = { 0, 0, 1, 1, 0, 0, 0, 0, 0 };
-    int aud_has[9] = { 0, 0, 0, 0, 0, 1, 1, 0, 0 };
+    /* Construct an interleaved 12-step 4-Modal (Text + Vision + Audio + 3D) sequence with Out-of-Band Role Channel */
+    int T = 12;
+    int mod[12]       = { 0, 0, 0, 0, 0, 1, 1, 0, 2, 2, 3, 3 };
+    int role[12]      = { 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2 };
+    int toks[12]      = { AMA10_TOK_BOS, 'A', 'M', 'A', AMA10_TOK_IMG_START, 0, 0, AMA10_TOK_AUD_START, 0, 0, 0, 0 };
+    int tgts[12]      = { 'A', 'M', 'A', '!', AMA10_TOK_IMG_START, -1, -1, -1, -1, -1, -1, -1 };
+    int vis_has[12]   = { 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0 };
+    int aud_has[12]   = { 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0 };
+    int geo3d_has[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0 };
 
-    float *vis_in  = ama10_alloc_f32((size_t)(T * cfg.vision_patch_dim));
-    float *vis_tgt = ama10_alloc_f32((size_t)(T * cfg.vision_patch_dim));
-    float *aud_in  = ama10_alloc_f32((size_t)(T * cfg.audio_frame_dim));
-    float *aud_tgt = ama10_alloc_f32((size_t)(T * cfg.audio_frame_dim));
+    float *vis_in    = ama10_alloc_f32((size_t)(T * cfg.vision_patch_dim));
+    float *vis_tgt   = ama10_alloc_f32((size_t)(T * cfg.vision_patch_dim));
+    float *aud_in    = ama10_alloc_f32((size_t)(T * cfg.audio_frame_dim));
+    float *aud_tgt   = ama10_alloc_f32((size_t)(T * cfg.audio_frame_dim));
+    float *geo3d_in  = ama10_alloc_f32((size_t)(T * cfg.geo3d_patch_dim));
+    float *geo3d_tgt = ama10_alloc_f32((size_t)(T * cfg.geo3d_patch_dim));
 
     AMA10Rng drng;
     ama10_rng_seed(&drng, 31415ULL);
@@ -162,6 +167,10 @@ static void test_end_to_end_gradcheck(void) {
     for (int i = 0; i < T * cfg.audio_frame_dim; ++i) {
         aud_in[i] = 0.5f * ama10_rng_normal(&drng);
         aud_tgt[i] = 0.5f * ama10_rng_normal(&drng);
+    }
+    for (int i = 0; i < T * cfg.geo3d_patch_dim; ++i) {
+        geo3d_in[i] = 0.5f * ama10_rng_normal(&drng);
+        geo3d_tgt[i] = 0.5f * ama10_rng_normal(&drng);
     }
 
     AMA10BatchItem item;
@@ -176,6 +185,9 @@ static void test_end_to_end_gradcheck(void) {
     item.aud_in = aud_in;
     item.aud_target = aud_tgt;
     item.aud_has_target = aud_has;
+    item.geo3d_in = geo3d_in;
+    item.geo3d_target = geo3d_tgt;
+    item.geo3d_has_target = geo3d_has;
 
     const uint64_t fseed = 55555ULL;
     ama10_param_zero_grad(&m.params);
@@ -254,7 +266,7 @@ static void test_end_to_end_gradcheck(void) {
 
     for (size_t i = 0; i < m.params.count; ++i) free(ana_grads[i]);
     free(ana_grads);
-    free(vis_in); free(vis_tgt); free(aud_in); free(aud_tgt);
+    free(vis_in); free(vis_tgt); free(aud_in); free(aud_tgt); free(geo3d_in); free(geo3d_tgt);
     ama10_model_free(&m);
 }
 
@@ -313,6 +325,7 @@ static void test_convergence(int use_qat, int use_quest, const char *label) {
     int actual_T = a + 2;
 
     AMA10BatchItem item;
+    memset(&item, 0, sizeof(item));
     item.T = actual_T;
     item.mod = mod; item.role = NULL; item.tokens = toks; item.target_tokens = tgts;
     item.vis_in = vis_in; item.vis_target = vis_tgt; item.vis_has_target = vis_has;
@@ -362,8 +375,11 @@ static void test_convergence(int use_qat, int use_quest, const char *label) {
               "Rectified-Flow Any-to-Any RGB image synthesis -> %s", ppm);
         CHECK(ama10_generate_audio_wav(&m2, "AMA-10", 8, 8000, 3, 4, 8ULL, wav) == 0,
               "Rectified-Flow Any-to-Any PCM audio synthesis -> %s", wav);
+        const char *ply = "test_tmp.ply";
+        CHECK(ama10_generate_3d_ply(&m2, "AMA-10", 4, 3, 4, 9ULL, ply) == 0,
+              "PSC-SRRF Any-to-Any 3D point-cloud synthesis -> %s", ply);
 
-        remove(ck); remove(qck); remove(ppm); remove(wav);
+        remove(ck); remove(qck); remove(ppm); remove(wav); remove(ply);
         ama10_model_free(&m2);
     }
 
@@ -424,6 +440,7 @@ static void test_distill_grpo_and_data(void) {
     ds.n_records = 2;
     ds.vision_patch_dim = 48;
     ds.audio_frame_dim = 32;
+    ds.geo3d_patch_dim = 48;
     ds.n_languages = 2;
     ds.records = (AMA10DataRecord *)calloc(2, sizeof(AMA10DataRecord));
     const char *s0 = "AMA-10 English sample";
@@ -435,6 +452,8 @@ static void test_distill_grpo_and_data(void) {
     ds.records[0].vis_patches[5] = 0.42f;
     ds.records[0].n_aud = 2; ds.records[0].aud_frames = ama10_alloc_f32(64);
     ds.records[0].aud_frames[7] = -0.33f;
+    ds.records[0].n_3d = 2; ds.records[0].geo3d_patches = ama10_alloc_f32(96);
+    ds.records[0].geo3d_patches[11] = 0.77f;
 
     ds.records[1].lang_id = 1; ds.records[1].text_len = (uint32_t)strlen(s1);
     ds.records[1].text_bytes = (uint8_t *)malloc(ds.records[1].text_len);
@@ -448,7 +467,8 @@ static void test_distill_grpo_and_data(void) {
                 ds2.n_records == 2 &&
                 ds2.records[0].text_len == ds.records[0].text_len &&
                 fabsf(ds2.records[0].vis_patches[5] - 0.42f) < 1e-6f &&
-                fabsf(ds2.records[0].aud_frames[7] + 0.33f) < 1e-6f;
+                fabsf(ds2.records[0].aud_frames[7] + 0.33f) < 1e-6f &&
+                fabsf(ds2.records[0].geo3d_patches[11] - 0.77f) < 1e-6f;
     CHECK(ok_eq, ".ama10d omni-dataset binary shard roundtrip exact");
     remove(dspath);
     ama10_dataset_free(&ds);
@@ -545,9 +565,15 @@ static void test_anti_injection_and_jepa(void) {
     ama10_vision_dct_to_patch(v_dct, v_rec, 4);
     float v_err = 0.0f;
     for (int i = 0; i < 48; ++i) { float d = fabsf(v_in[i] - v_rec[i]); if (d > v_err) v_err = d; }
-    CHECK(a_err < 1e-5f && v_err < 1e-5f && fabs(e_in - e_dct) < 1e-4,
-          "Orthonormal 1D/2D DCT Parseval & inverse exact (1D=%.2e, 2D=%.2e, dE=%.2e)",
-          a_err, v_err, fabs(e_in - e_dct));
+    float g3_in[48], g3_dct[48], g3_rec[48];
+    for (int i = 0; i < 48; ++i) g3_in[i] = 0.5f * ama10_rng_normal(&srng);
+    ama10_geo3d_patch_to_dct(g3_in, g3_dct, 8);
+    ama10_geo3d_dct_to_patch(g3_dct, g3_rec, 8);
+    float g3_err = 0.0f;
+    for (int i = 0; i < 48; ++i) { float d = fabsf(g3_in[i] - g3_rec[i]); if (d > g3_err) g3_err = d; }
+    CHECK(a_err < 1e-5f && v_err < 1e-5f && g3_err < 1e-5f && fabs(e_in - e_dct) < 1e-4,
+          "Orthonormal 1D/2D/3D DCT Parseval & inverse exact (1D=%.2e, 2D=%.2e, 3D=%.2e, dE=%.2e)",
+          a_err, v_err, g3_err, fabs(e_in - e_dct));
 
     ama10_model_free(&m);
 }
@@ -572,6 +598,7 @@ static void test_batched_gpu_parity(void) {
 
     for (int b = 0; b < 3; ++b) {
         int T = Ts[b];
+        memset(&items[b], 0, sizeof(items[b]));
         items[b].T = T;
         items[b].mod  = (int *)calloc((size_t)T, sizeof(int));
         items[b].role = (int *)calloc((size_t)T, sizeof(int));
@@ -579,20 +606,25 @@ static void test_batched_gpu_parity(void) {
         items[b].target_tokens = (int *)calloc((size_t)T, sizeof(int));
         items[b].vis_has_target = (int *)calloc((size_t)T, sizeof(int));
         items[b].aud_has_target = (int *)calloc((size_t)T, sizeof(int));
+        items[b].geo3d_has_target = (int *)calloc((size_t)T, sizeof(int));
         items[b].vis_in  = ama10_alloc_f32((size_t)T * (size_t)cfg.vision_patch_dim);
         items[b].vis_target = ama10_alloc_f32((size_t)T * (size_t)cfg.vision_patch_dim);
         items[b].aud_in  = ama10_alloc_f32((size_t)T * (size_t)cfg.audio_frame_dim);
         items[b].aud_target = ama10_alloc_f32((size_t)T * (size_t)cfg.audio_frame_dim);
+        items[b].geo3d_in  = ama10_alloc_f32((size_t)T * (size_t)cfg.geo3d_patch_dim);
+        items[b].geo3d_target = ama10_alloc_f32((size_t)T * (size_t)cfg.geo3d_patch_dim);
 
         for (int t = 0; t < T; ++t) {
             items[b].tokens[t] = (t == 0) ? AMA10_TOK_BOS : ('A' + ((t + b * 7) % 26));
-            items[b].target_tokens[t] = (t + 1 < T - 4) ? ('A' + ((t + 1 + b * 7) % 26)) : -1;
+            items[b].target_tokens[t] = (t + 1 < T - 5) ? ('A' + ((t + 1 + b * 7) % 26)) : -1;
             items[b].role[t] = (t < T / 2) ? AMA10_ROLE_EXTERNAL : AMA10_ROLE_MODEL;
         }
-        items[b].vis_has_target[T - 4] = 1;
-        items[b].mod[T - 3] = AMA10_MOD_VISION;
-        items[b].aud_has_target[T - 2] = 1;
-        items[b].mod[T - 1] = AMA10_MOD_AUDIO;
+        items[b].vis_has_target[T - 5] = 1;
+        items[b].mod[T - 4] = AMA10_MOD_VISION;
+        items[b].aud_has_target[T - 3] = 1;
+        items[b].mod[T - 2] = AMA10_MOD_AUDIO;
+        items[b].geo3d_has_target[T - 2] = 1;
+        items[b].mod[T - 1] = AMA10_MOD_3D;
         for (int i = 0; i < T * cfg.vision_patch_dim; ++i) {
             items[b].vis_in[i] = 0.4f * ama10_rng_normal(&drng);
             items[b].vis_target[i] = 0.4f * ama10_rng_normal(&drng);
@@ -600,6 +632,10 @@ static void test_batched_gpu_parity(void) {
         for (int i = 0; i < T * cfg.audio_frame_dim; ++i) {
             items[b].aud_in[i] = 0.4f * ama10_rng_normal(&drng);
             items[b].aud_target[i] = 0.4f * ama10_rng_normal(&drng);
+        }
+        for (int i = 0; i < T * cfg.geo3d_patch_dim; ++i) {
+            items[b].geo3d_in[i] = 0.4f * ama10_rng_normal(&drng);
+            items[b].geo3d_target[i] = 0.4f * ama10_rng_normal(&drng);
         }
     }
 
@@ -648,8 +684,9 @@ static void test_batched_gpu_parity(void) {
     ama10_batch_workspace_free(&ws);
     for (int b = 0; b < 3; ++b) {
         free(items[b].mod); free(items[b].role); free(items[b].tokens); free(items[b].target_tokens);
-        free(items[b].vis_has_target); free(items[b].aud_has_target);
+        free(items[b].vis_has_target); free(items[b].aud_has_target); free(items[b].geo3d_has_target);
         free(items[b].vis_in); free(items[b].vis_target); free(items[b].aud_in); free(items[b].aud_target);
+        free(items[b].geo3d_in); free(items[b].geo3d_target);
     }
     ama10_model_free(&m_seq);
     ama10_model_free(&m_bat);

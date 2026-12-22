@@ -1,4 +1,5 @@
 #include "ama10_core.h"
+#include "ama10_opencl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -130,8 +131,8 @@ void ama10_core_init(AMA10Core *core, const AMA10Config *cfg,
 
     for (int l = 0; l < core->n_layers; ++l) {
         AMA10Layer *ly = &core->layers[l];
-        /* 3:1 Hybrid Ratio: layers 0,1,2 -> Gated DeltaNet, layer 3 -> GQA Attention */
-        ly->type = ((l % 4) == 3) ? AMA10_LAYER_GQA : AMA10_LAYER_GDN;
+        /* 1:1 Interleaved Hybrid Ratio: even -> Gated DeltaNet (O(1) memory), odd -> GQA+RoPE (deep recall) */
+        ly->type = ((l & 1) == 1) ? AMA10_LAYER_GQA : AMA10_LAYER_GDN;
         ly->D = core->D;
         ly->n_heads = core->n_heads;
         ly->n_kv_heads = core->n_kv_heads;
@@ -820,6 +821,12 @@ static void gdn_mixer_batched_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
         lc->b_sig[i] = sigmoid_f(lc->b_sig[i]);
     }
 
+    if (ama10_ocl_gdn_batched_forward(lc, lc->q_norm, lc->k_norm, lc->v,
+                                      lc->a_sig, lc->b_sig, lc->gdn_u, lc->mix_out,
+                                      M_list, M_offsets, B, M_total, H, hd) == 0) {
+        return;
+    }
+
     size_t state_stride = (size_t)H * (size_t)hd * (size_t)hd;
     int b;
 #ifdef AMA10_USE_OPENMP
@@ -873,6 +880,11 @@ static void gdn_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCac
     float *da_pre  = ama10_alloc_f32((size_t)M_total * (size_t)H);
     float *db_pre  = ama10_alloc_f32((size_t)M_total * (size_t)H);
 
+    int gpu_ok = (ama10_ocl_gdn_batched_backward(lc, lc->q_norm, lc->k_norm, lc->v,
+                                                 lc->a_sig, lc->b_sig, lc->gdn_u, dmix_out,
+                                                 dq_norm, dk_norm, dv, da_pre, db_pre,
+                                                 M_list, M_offsets, B, M_total, H, hd) == 0);
+    if (!gpu_ok) {
     size_t state_stride = (size_t)H * (size_t)hd * (size_t)hd;
     int b;
 #ifdef AMA10_USE_OPENMP
@@ -945,6 +957,7 @@ static void gdn_mixer_batched_backward(const AMA10Layer *ly, const AMA10LayerCac
         }
         free(dS); free(g_vec); free(e_vec); free(du_vec);
     }
+    } /* end CPU GDN fallback */
 
     float *dq = ama10_alloc_f32((size_t)M_total * (size_t)D);
     float *dk = ama10_alloc_f32((size_t)M_total * (size_t)D);

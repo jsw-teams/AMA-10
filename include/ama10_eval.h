@@ -31,11 +31,13 @@ typedef struct {
     float mean_chunk_ratio;
     int   chunker_healthy;
 
-    /* Vision & Audio Real-World Metrics */
+    /* Vision, Audio & 3D Real-World Metrics */
     float val_vision_psnr_db;
     float live_vision_std;
     float val_audio_snr_db;
     float live_audio_rms;
+    float val_3d_psnr_db;
+    float live_3d_std;
 
     /* Security & Live Generation Quality */
     float role_isolation_delta;  /* > 0 proves non-spoofable role channel */
@@ -58,7 +60,8 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                                                 int max_eval_records, int recurrent_steps,
                                                 uint64_t entropy_seed,
                                                 const char *out_ppm_path,
-                                                const char *out_wav_path);
+                                                const char *out_wav_path,
+                                                const char *out_ply_path);
 
 void ama10_print_audit_report(const AMA10AuditReport *rep);
 int  ama10_write_audit_markdown(const AMA10AuditReport *rep, const AMA10Model *m,

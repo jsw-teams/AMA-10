@@ -5,17 +5,19 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.11"
+#define AMA10_VERSION_STR "2026.12.14"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Modality stream identifiers */
+/* Modality stream identifiers (Unified Any-to-Any: Text + Vision + Audio + 3D) */
 typedef enum {
-    AMA10_MOD_TEXT   = 0, /* Raw UTF-8 byte stream + 8 control tokens (vocab 264) */
-    AMA10_MOD_VISION = 1, /* Continuous raw RGB image patches                     */
-    AMA10_MOD_AUDIO  = 2  /* Continuous raw audio waveform frames                 */
+    AMA10_MOD_TEXT   = 0, /* Raw UTF-8 byte stream + 10 control tokens (vocab 266)    */
+    AMA10_MOD_VISION = 1, /* Continuous raw RGB image patches (2D orthonormal DCT)    */
+    AMA10_MOD_AUDIO  = 2, /* Continuous raw audio waveform frames (1D orthonormal DCT)*/
+    AMA10_MOD_3D     = 3, /* Continuous Morton-ordered 3D XYZRGB point-patches (3D DCT)*/
+    AMA10_NUM_MODS   = 4
 } AMA10Modality;
 
 /* Out-of-Band Structural Role Channel (Anti-Prompt-Injection Control Plane):
@@ -37,7 +39,9 @@ enum {
     AMA10_TOK_AUD_END     = 261,
     AMA10_TOK_THINK_START = 262,
     AMA10_TOK_THINK_END   = 263,
-    AMA10_VOCAB_SIZE      = 264
+    AMA10_TOK_3D_START    = 264,
+    AMA10_TOK_3D_END      = 265,
+    AMA10_VOCAB_SIZE      = 266
 };
 
 /* Model scale presets */
@@ -58,15 +62,17 @@ typedef struct {
     int d_ff;               /* SwiGLU intermediate dimension                      */
     int n_core_layers;      /* Layers inside Recurrent Core (3:1 GDN:GQA pattern) */
     int recurrent_steps;    /* Recurrent depth R (latent reasoning iterations)    */
-    int vocab_size;         /* 264: 256 raw UTF-8 bytes + 8 omni control tokens   */
+    int vocab_size;         /* 266: 256 raw UTF-8 bytes + 10 omni control tokens  */
     int vision_patch_dim;   /* Raw pixel patch dim (e.g., 4*4*3=48 or 16*16*3)    */
     int audio_frame_dim;    /* Raw audio frame dim (e.g., 32 or 320 samples)      */
+    int geo3d_patch_dim;    /* 3D spatial patch dim (e.g., 8 pts * 6 XYZRGB = 48) */
     int flow_hidden_dim;    /* Hidden dim for Rectified Flow velocity MLP         */
     int flow_steps;         /* Default ODE integration steps for generation       */
     int max_seq_len;        /* Maximum raw omni-stream sequence length            */
     float target_chunk_ratio; /* Target dynamic chunking ratio (e.g. 0.55)        */
     float ratio_loss_weight;  /* Weight for ratio-balancing auxiliary loss        */
     float jepa_loss_weight;   /* Weight for self-supervised latent chunk JEPA     */
+    float mtp_loss_weight;    /* Weight for Multi-Horizon Byte Prediction (MTP-3) */
     int use_qat_ternary;      /* 0=FP32, 1=Native BitNet b1.58 STE QAT            */
     int use_hadamard_quest; /* 0=off,  1=QuEST FWHT pre-rotation before QAT       */
     int use_psdc;           /* 1=AMA-10 Original PS-DC + CLEF, 0=H-Net baseline   */
@@ -78,9 +84,11 @@ typedef struct {
 static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     AMA10Config cfg;
     cfg.vocab_size         = AMA10_VOCAB_SIZE;
-    cfg.target_chunk_ratio = 0.55f; /* Balanced compression + high-fidelity byte copying */
+    cfg.target_chunk_ratio = 0.42f; /* True word/morpheme compression enabled by Byte-GDN Enc/Dec U-Net */
     cfg.ratio_loss_weight  = 0.05f;
     cfg.jepa_loss_weight   = 0.15f; /* Label-free latent chunk JEPA alignment */
+    cfg.mtp_loss_weight    = 0.30f; /* Multi-Horizon Byte Planning (t+2, t+3) */
+    cfg.geo3d_patch_dim    = 48;    /* 8 Morton-ordered 3D points x 6 (x,y,z,r,g,b) */
     cfg.flow_steps         = 8;
     cfg.use_qat_ternary    = 0;
     cfg.use_hadamard_quest = 0;
@@ -141,14 +149,14 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.n_kv_heads       = 2;
             cfg.head_dim         = 48;
             cfg.d_ff             = 1024;
-            cfg.n_core_layers    = 6; /* 5 GDN + 1 GQA (layer 3) */
+            cfg.n_core_layers    = 6; /* 1:1 Interleaved: 3 GDN + 3 GQA x R=2 + Byte-GDN Enc/Dec = 14 deep layers */
             cfg.recurrent_steps  = 2;
             cfg.vision_patch_dim = 48; /* 4x4 RGB */
             cfg.audio_frame_dim  = 32;
             cfg.flow_hidden_dim  = 512;
-            cfg.max_seq_len      = 320;
-            cfg.ngram2_buckets   = 8192;
-            cfg.ngram3_buckets   = 16384;
+            cfg.max_seq_len      = 512; /* Full multi-sentence multilingual comprehension context */
+            cfg.ngram2_buckets   = 2048; /* Compact generalizing MB-Hash (anti-overfitting) */
+            cfg.ngram3_buckets   = 4096;
             break;
         case AMA10_PRESET_VAL50M:
             cfg.d_model          = 512;

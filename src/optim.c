@@ -202,6 +202,7 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
 #endif
     for (i = 0; i < n_params; ++i) {
         AMA10Param *p = &params->items[i];
+        if (!p->is_matrix_2d && p->numel > 500000) continue; /* handled in parallel below */
         float *w = p->data;
         const float *g = p->grad;
         float *m = opt->m_buf[i];
@@ -246,6 +247,34 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
                 float v_hat = v[j] / bc2;
                 w[j] = w[j] * decay - lr * m_hat / (sqrtf(v_hat) + eps);
             }
+        }
+    }
+
+    /* Parallel elementwise AdamW for giant embedding tables (e.g., MB-Hash 2/3-gram tables) */
+    for (i = 0; i < n_params; ++i) {
+        AMA10Param *p = &params->items[i];
+        if (p->is_matrix_2d || p->numel <= 500000) continue;
+        float *w = p->data;
+        const float *g = p->grad;
+        float *m = opt->m_buf[i];
+        float *v = opt->v_buf[i];
+        int n = (int)p->numel;
+        float lr = opt->cfg.lr_adamw * lr_scale;
+        float b1 = opt->cfg.beta1;
+        float b2 = opt->cfg.beta2;
+        float eps = opt->cfg.eps;
+        float decay = 1.0f - lr * opt->cfg.weight_decay;
+        int j;
+#ifdef AMA10_USE_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (j = 0; j < n; ++j) {
+            float gj = g[j];
+            float mj = b1 * m[j] + (1.0f - b1) * gj;
+            float vj = b2 * v[j] + (1.0f - b2) * gj * gj;
+            m[j] = mj;
+            v[j] = vj;
+            w[j] = w[j] * decay - lr * (mj / bc1) / (sqrtf(vj / bc2) + eps);
         }
     }
     ama10_ocl_invalidate_weights();
