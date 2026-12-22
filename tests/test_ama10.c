@@ -653,7 +653,8 @@ static void test_batched_gpu_parity(void) {
         }
     }
 
-    /* Batched execution */
+    /* Batched execution (explicitly exercises Full VRAM-Resident RTX 4050 GPU Core if available!) */
+    int ocl_on = (ama10_ocl_init(-1, -1) == 0);
     AMA10BatchWorkspace ws;
     ama10_batch_workspace_init(&ws, &m_bat, 3);
     AMA10Model workers[2];
@@ -662,6 +663,7 @@ static void test_batched_gpu_parity(void) {
 
     AMA10LossReport br = ama10_model_batch_forward_backward(
         &m_bat, &ws, workers, 2, items, 3, 2, 1, fseeds, NULL, NULL, NULL, NULL);
+    if (ocl_on) ama10_ocl_shutdown();
 
     float loss_err = fabsf((float)seq_loss - br.total_loss);
     float max_g_err = 0.0f;

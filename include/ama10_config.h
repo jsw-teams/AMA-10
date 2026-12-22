@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.17"
+#define AMA10_VERSION_STR "2026.12.18"
 
 #ifdef __cplusplus
 extern "C" {
@@ -164,7 +164,7 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             cfg.n_kv_heads       = 4;
             cfg.head_dim         = 32;
             cfg.d_ff             = 1408; /* Exact 22x64 SGEMM tile multiple */
-            cfg.n_core_layers    = 8;    /* 1:1 Interleaved: 4 GDN + 4 GQA x R=2 + Byte-GDN Enc/Dec = 18 deep layers */
+            cfg.n_core_layers    = 6;    /* 1:1 Interleaved: 3 GDN + 3 GQA x R=2 + Byte-GDN Enc/Dec = 14 deep layers (fits 100% in 6GB GDDR6!) */
             cfg.recurrent_steps  = 2;
             cfg.vision_patch_dim = 48;   /* 4x4 RGB 50%-overlap Raster Left+Top */
             cfg.audio_frame_dim  = 32;   /* 75%-overlap Hann DCT speech frames */

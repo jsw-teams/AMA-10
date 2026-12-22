@@ -1,4 +1,5 @@
 #include "ama10_opencl.h"
+#include "opencl_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -464,6 +465,7 @@ typedef struct {
     pfn_clEnqueueNDRangeKernel    f_EnqueueNDRangeKernel;
     pfn_clFinish                  f_Finish;
 
+    cl_device_id     dev;
     cl_context       ctx;
     cl_command_queue queue;
     cl_program       prog;
@@ -503,7 +505,7 @@ typedef struct {
         size_t       bytes;
         cl_mem       dev_buf;
         uint64_t     version;
-    } wcache[256];
+    } wcache[512];
     int      wcache_count;
     uint64_t weight_version;
 } OCLState;
@@ -546,7 +548,7 @@ static int ensure_buf(cl_mem *buf, size_t *cap, size_t need_bytes) {
         *buf = NULL;
         *cap = 0;
     }
-    size_t alloc_sz = need_bytes + (need_bytes / 2);
+    size_t alloc_sz = need_bytes + (need_bytes / 8);
     cl_int err = 0;
     *buf = g_ocl.f_CreateBuffer(g_ocl.ctx, CL_MEM_READ_WRITE, alloc_sz, NULL, &err);
     if (err != CL_SUCCESS || !*buf) return -1;
@@ -567,7 +569,7 @@ static cl_mem get_vram_weight(const float *host_w, size_t sz_bytes) {
             return g_ocl.wcache[i].dev_buf;
         }
     }
-    if (g_ocl.wcache_count < 256) {
+    if (g_ocl.wcache_count < 512) {
         cl_int err = 0;
         cl_mem dev = g_ocl.f_CreateBuffer(g_ocl.ctx, CL_MEM_READ_WRITE, sz_bytes, NULL, &err);
         if (err == CL_SUCCESS && dev) {
@@ -675,6 +677,7 @@ int ama10_ocl_init(int platform_idx, int device_idx) {
     g_ocl.f_GetDeviceInfo(best_dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(cl_ulong), &g_ocl.info.global_mem_bytes, NULL);
     g_ocl.f_GetDeviceInfo(best_dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(cl_ulong), &g_ocl.info.local_mem_bytes, NULL);
 
+    g_ocl.dev = best_dev;
     cl_int err = 0;
     g_ocl.ctx = g_ocl.f_CreateContext(NULL, 1, &best_dev, NULL, NULL, &err);
     if (err != CL_SUCCESS || !g_ocl.ctx) return -5;
@@ -718,6 +721,7 @@ int ama10_ocl_init(int platform_idx, int device_idx) {
 
 void ama10_ocl_shutdown(void) {
     if (!g_ocl.initialized) return;
+    ama10_ocl_core_shutdown();
     for (int i = 0; i < g_ocl.wcache_count; ++i) {
         if (g_ocl.wcache[i].dev_buf) g_ocl.f_ReleaseMemObject(g_ocl.wcache[i].dev_buf);
     }
@@ -1317,4 +1321,54 @@ int ama10_ocl_self_test(double *out_gflops, float *out_max_err) {
 
     free(X); free(W); free(B); free(Ygpu); free(Ycpu);
     return (max_err < 1e-3f) ? 0 : -3;
+}
+
+/* ---------------- Internal Hooks for VRAM-Resident opencl_core.c ---------------- */
+
+int ama10_ocl_get_handle(AMA10OCLHandle *out) {
+    if (!ama10_ocl_is_enabled() || !out) return -1;
+    if (ensure_buf(&g_ocl.buf_bias, &g_ocl.cap_bias, 64) != 0) return -2;
+    out->dev                       = g_ocl.dev;
+    out->ctx                       = g_ocl.ctx;
+    out->queue                     = g_ocl.queue;
+    out->k_fwd                     = g_ocl.k_fwd;
+    out->k_bwd_dx                  = g_ocl.k_bwd_dx;
+    out->k_bwd_dw                  = g_ocl.k_bwd_dw;
+    out->k_gdn_fwd                 = g_ocl.k_gdn_fwd;
+    out->k_gdn_bwd                 = g_ocl.k_gdn_bwd;
+    out->dummy_bias                = g_ocl.buf_bias;
+    out->f_CreateProgramWithSource = g_ocl.f_CreateProgramWithSource;
+    out->f_BuildProgram            = g_ocl.f_BuildProgram;
+    out->f_GetProgramBuildInfo     = g_ocl.f_GetProgramBuildInfo;
+    out->f_CreateKernel            = g_ocl.f_CreateKernel;
+    out->f_CreateBuffer            = g_ocl.f_CreateBuffer;
+    out->f_ReleaseMemObject        = g_ocl.f_ReleaseMemObject;
+    out->f_ReleaseKernel           = g_ocl.f_ReleaseKernel;
+    out->f_ReleaseProgram          = g_ocl.f_ReleaseProgram;
+    out->f_EnqueueWriteBuffer      = g_ocl.f_EnqueueWriteBuffer;
+    out->f_EnqueueReadBuffer       = g_ocl.f_EnqueueReadBuffer;
+    out->f_SetKernelArg            = g_ocl.f_SetKernelArg;
+    out->f_EnqueueNDRangeKernel    = g_ocl.f_EnqueueNDRangeKernel;
+    out->f_Finish                  = g_ocl.f_Finish;
+    return 0;
+}
+
+void ama10_ocl_lock_raw(void)   { ocl_lock(); }
+void ama10_ocl_unlock_raw(void) { ocl_unlock(); }
+
+int ama10_ocl_ensure_buf_raw(ama10_cl_mem *buf, size_t *cap, size_t need_bytes) {
+    return ensure_buf(buf, cap, need_bytes);
+}
+
+ama10_cl_mem ama10_ocl_get_weight_raw(const float *host_w, size_t sz_bytes) {
+    return get_vram_weight(host_w, sz_bytes);
+}
+
+ama10_cl_mem ama10_ocl_get_gdn_states_raw(const void *key, size_t need_bytes) {
+    return get_vram_gdn_states(key, need_bytes);
+}
+
+void ama10_ocl_add_stats_raw(uint64_t calls, double flops) {
+    g_ocl.info.gpu_calls += calls;
+    g_ocl.info.gpu_flops += flops;
 }

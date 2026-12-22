@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AMA10 VERSION 2026.12.17 LANGUAGES C)
+project(AMA10 VERSION 2026.12.18 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,6 +12,7 @@ add_library(ama10_core STATIC
     src/tensor.c
     src/spectral.c
     src/opencl_backend.c
+    src/opencl_core.c
     src/chunking.c
     src/core.c
     src/omni.c

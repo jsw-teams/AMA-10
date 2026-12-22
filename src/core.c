@@ -1,5 +1,6 @@
 #include "ama10_core.h"
 #include "ama10_opencl.h"
+#include "opencl_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1198,6 +1199,9 @@ void ama10_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
                                 const float *z_in, float *z_out,
                                 const int *M_list, const int *M_offsets, int B,
                                 int M_total, int recurrent_steps) {
+    if (ama10_ocl_core_forward_batched(core, cache, z_in, z_out, M_list, M_offsets, B, M_total, recurrent_steps) == 0) {
+        return;
+    }
     if (recurrent_steps < 1) recurrent_steps = 1;
     if (recurrent_steps > cache->max_R) recurrent_steps = cache->max_R;
     cache->last_M = M_total;
@@ -1252,6 +1256,9 @@ void ama10_core_backward_batched(const AMA10Core *core, const AMA10CoreCache *ca
                                  const float *z_in, const float *dz_out, float *dz_in,
                                  const int *M_list, const int *M_offsets, int B,
                                  int M_total) {
+    if (ama10_ocl_core_backward_batched(core, cache, z_in, dz_out, dz_in, M_list, M_offsets, B, M_total) == 0) {
+        return;
+    }
     int R = cache->last_R;
     int D = core->D;
     size_t MD = (size_t)M_total * (size_t)D;
