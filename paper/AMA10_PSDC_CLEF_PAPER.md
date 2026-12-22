@@ -109,7 +109,8 @@ Trained from identical random seed (`20261221`) on identical disjoint HuggingFac
 | `2026.12.13` | Medium 17.50M, **8L + 2nd-Order `MN-PSC-SRRF` + Snake-3D + 75% Audio** | `2.524` | `2.37 bpb` | `15.85 dB` | `+9.65 dB` | **`30.36 dB`** | `100%` | `RELEASE_BLOCKED` (6/10) |
 | `2026.12.14` | Medium 17.73M (`9.68 MB` b1.58), Hierarchical Byte-GDN U-Net + 50% Vision (`1368 TFLOPs`) | `1.942` | `1.81 bpb` | `19.47 dB` | `+10.42 dB` | `30.89 dB` | `100%` | `RELEASE_BLOCKED` (7/10) |
 | `2026.12.15` | Medium 17.73M, **Diffusion Forcing + Tight SRRF + V6 81K Corpus (`2164 TFLOPs`)** | **`1.685`** | `1.73 bpb` | `18.93 dB` | **`+12.34 dB`** | **`31.71 dB`** | `100%` | `RELEASE_BLOCKED` (8/10) |
-| **`2026.12.16`** | **Medium 17.73M (`9.68 MB` b1.58), Consistent Raster Left+Top 2D Vision (`3311 TFLOPs`)** | `1.869` | `1.77 bpb` | **`22.72 dB`** | **`+12.31 dB`** | **`31.54 dB`** | **`100%`** | **`RELEASE_BLOCKED` (9/10 PASS)** |
+| `2026.12.16` | Medium 17.73M (`9.68 MB` b1.58), Consistent Raster Left+Top 2D Vision (`3311 TFLOPs`) | `1.869` | `1.77 bpb` | `22.72 dB` | `+12.31 dB` | `31.54 dB` | `100%` | `RELEASE_BLOCKED` (9/10) |
+| **`2026.12.17`** | **Medium 17.73M, `128×128` Coalesced SGEMM + GPU Muon + Zero-WD Skip + V7 (`3870 TFLOPs`)** | `1.959` | `2.12 bpb` | **`23.33 dB`** | **`+14.64 dB`** | **`32.76 dB`** | **`100%`** | **`RELEASE_BLOCKED` (8-9/10)** |
 
 **2026.12.12–2026.12.16 Breakthrough Summary**:
 1. **Hierarchical Byte-Concept-Byte U-Net (`Byte-GDN Enc -> PS-DC+CSC -> 1:1 GDN:GQA Core -> Byte-GDN Dec`) + `MTP-3`**: Adding full-resolution nonlinear Gated DeltaNet encoder/decoder stages around `PS-DC` eliminated intra-chunk byte spelling errors, accelerated 50-step convergence **10×–376×**, and drove held-out 31-language UTF-8 BPB to **`1.685 bpb`** (Live Entropy **`1.73–2.04 bpb` [PASS]**) at a native b1.58 edge footprint of **`9.675 MB`**.

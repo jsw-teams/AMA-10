@@ -476,6 +476,14 @@ void ama10_linear_backward(float *dx, float *dw, float *db,
         }
     }
 
+    /* Fast pipelined GPU path when computing both dX and dW without FWHT: uploads dY once! */
+    if (dx && dw && !do_fwht &&
+        ama10_ocl_linear_backward_both(dx, dw, dy, x_eff, w_eff, T, in_dim, out_dim) == 0) {
+        free(x_tmp);
+        free(w_tmp);
+        return;
+    }
+
     /* dx += dy @ W_eff (if FWHT: transform back by H since H^T = H) */
     if (dx) {
         float *dx_dst = do_fwht ? (dx_tmp = ama10_alloc_f32((size_t)T * (size_t)in_dim)) : dx;

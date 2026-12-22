@@ -52,6 +52,10 @@ int ama10_ocl_linear_backward_dx(float *dx, const float *dy, const float *w,
 int ama10_ocl_linear_backward_dw(float *dw, const float *dy, const float *x,
                                  int T, int in_dim, int out_dim);
 
+int ama10_ocl_linear_backward_both(float *dx, float *dw, const float *dy,
+                                   const float *x, const float *w,
+                                   int T, int in_dim, int out_dim);
+
 /* GPU-accelerated VRAM-Resident Ragged-Batched Gated DeltaNet Forward & Backward.
    state_key identifies the layer cache slot (keeps S_t states 100% resident in RTX 4050 VRAM,
    avoiding all PCIe traffic for S_t). Returns 0 if executed on GPU, non-zero for CPU fallback. */
@@ -70,6 +74,10 @@ int ama10_ocl_gdn_batched_backward(const void *state_key,
                                    float *da_pre, float *db_pre,
                                    const int *M_list, const int *M_offsets,
                                    int B, int M_total, int H, int hd);
+
+/* GPU-accelerated VRAM-Resident Quintic Newton-Schulz orthogonalization for Muon optimizer.
+   Assumes R <= C and W[R, C] is already Frobenius-normalized. Returns 0 if executed on GPU. */
+int ama10_ocl_newton_schulz_5(float *W, int R, int C, int steps);
 
 /* Self-test: validates RTX 4050 OpenCL SGEMM numerical parity vs CPU and reports GFLOP/s */
 int ama10_ocl_self_test(double *out_gflops, float *out_max_err);

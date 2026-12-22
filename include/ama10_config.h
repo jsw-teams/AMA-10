@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.16"
+#define AMA10_VERSION_STR "2026.12.17"
 
 #ifdef __cplusplus
 extern "C" {
@@ -160,18 +160,18 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
             break;
         case AMA10_PRESET_VAL50M:
             cfg.d_model          = 512;
-            cfg.n_heads          = 8;
-            cfg.n_kv_heads       = 2;
-            cfg.head_dim         = 64;
-            cfg.d_ff             = 1408;
-            cfg.n_core_layers    = 8; /* 6 GDN + 2 GQA */
-            cfg.recurrent_steps  = 4;
-            cfg.vision_patch_dim = 192; /* 8x8 RGB */
-            cfg.audio_frame_dim  = 160;
+            cfg.n_heads          = 16;   /* 16 rich heads x 32-dim = exact 1 NVIDIA warp (4x SM occupancy, 2x less VRAM!) */
+            cfg.n_kv_heads       = 4;
+            cfg.head_dim         = 32;
+            cfg.d_ff             = 1408; /* Exact 22x64 SGEMM tile multiple */
+            cfg.n_core_layers    = 8;    /* 1:1 Interleaved: 4 GDN + 4 GQA x R=2 + Byte-GDN Enc/Dec = 18 deep layers */
+            cfg.recurrent_steps  = 2;
+            cfg.vision_patch_dim = 48;   /* 4x4 RGB 50%-overlap Raster Left+Top */
+            cfg.audio_frame_dim  = 32;   /* 75%-overlap Hann DCT speech frames */
             cfg.flow_hidden_dim  = 512;
-            cfg.max_seq_len      = 1024;
-            cfg.ngram2_buckets   = 8192;
-            cfg.ngram3_buckets   = 16384;
+            cfg.max_seq_len      = 512;
+            cfg.ngram2_buckets   = 4096;
+            cfg.ngram3_buckets   = 8192;
             break;
         case AMA10_PRESET_EDGE1B:
         default:
