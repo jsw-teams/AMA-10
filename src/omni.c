@@ -759,6 +759,91 @@ void ama10_model_print_summary(const AMA10Model *m) {
 
 /* ---------------- Forward + Backward on Interleaved Omni-Stream ---------------- */
 
+/* Exact Analytical Cross-Entropy + Sparse Top-K Token-to-Byte Prefix Marginalization KD (T2B-KD):
+   Blended target distribution p_mix = (1 - a) * 1_{y_t} + a * p_teacher_byte.
+   Exact gradient w.r.t. logits[t, i] is (softmax(z)_i - p_mix_i) / N_valid (zero extra VRAM/passes!). */
+static float ama10_ce_t2bkd_forward_backward(float *dlogits, const float *logits,
+                                             const int *targets, int T, int V,
+                                             const uint8_t *kd_toks, const uint8_t *kd_probs,
+                                             int kd_len, int kd_k, float kd_alpha,
+                                             int *out_valid) {
+    if (!kd_toks || !kd_probs || kd_len <= 0 || kd_k <= 0 || kd_alpha <= 0.0f) {
+        return ama10_cross_entropy_forward_backward(dlogits, logits, targets, T, V, out_valid);
+    }
+    if (kd_alpha > 1.0f) kd_alpha = 1.0f;
+    if (dlogits) ama10_zero_f32(dlogits, (size_t)T * (size_t)V);
+
+    int valid = 0;
+    for (int t = 0; t < T; ++t) {
+        if (targets[t] >= 0 && targets[t] < V) valid++;
+    }
+    if (out_valid) *out_valid = valid;
+    if (valid == 0) return 0.0f;
+
+    float inv_n = 1.0f / (float)valid;
+    double total_loss = 0.0;
+    float *probs = ama10_alloc_f32((size_t)V);
+
+    for (int t = 0; t < T; ++t) {
+        int y = targets[t];
+        if (y < 0 || y >= V) continue;
+        const float *lt = logits + (size_t)t * V;
+        float max_v = lt[0];
+        for (int i = 1; i < V; ++i) if (lt[i] > max_v) max_v = lt[i];
+        float sum_e = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            probs[i] = expf(lt[i] - max_v);
+            sum_e += probs[i];
+        }
+        float inv_s = 1.0f / (sum_e + 1e-12f);
+        float log_z = logf(sum_e + 1e-12f) + max_v;
+
+        int use_kd_t = 0;
+        float psum = 0.0f;
+        const uint8_t *kt = NULL, *kp = NULL;
+        if (t < kd_len) {
+            kt = kd_toks  + (size_t)t * (size_t)kd_k;
+            kp = kd_probs + (size_t)t * (size_t)kd_k;
+            for (int k = 0; k < kd_k; ++k) psum += (float)kp[k];
+            if (psum > 0.5f) use_kd_t = 1;
+        }
+
+        if (use_kd_t) {
+            float a = kd_alpha;
+            float oma = 1.0f - a;
+            float inv_p = 1.0f / psum;
+            double lt_loss = (double)oma * (double)(log_z - lt[y]);
+            for (int k = 0; k < kd_k; ++k) {
+                if (kp[k] == 0) continue;
+                int tk = (int)kt[k];
+                if (tk >= 0 && tk < V) {
+                    lt_loss += (double)(a * (float)kp[k] * inv_p) * (double)(log_z - lt[tk]);
+                }
+            }
+            total_loss += lt_loss;
+            if (dlogits) {
+                float *dl = dlogits + (size_t)t * V;
+                for (int i = 0; i < V; ++i) dl[i] = probs[i] * inv_s * inv_n;
+                dl[y] -= oma * inv_n;
+                for (int k = 0; k < kd_k; ++k) {
+                    if (kp[k] == 0) continue;
+                    int tk = (int)kt[k];
+                    if (tk >= 0 && tk < V) dl[tk] -= (a * (float)kp[k] * inv_p) * inv_n;
+                }
+            }
+        } else {
+            total_loss += (double)(log_z - lt[y]);
+            if (dlogits) {
+                float *dl = dlogits + (size_t)t * V;
+                for (int i = 0; i < V; ++i) dl[i] = probs[i] * inv_s * inv_n;
+                dl[y] -= inv_n;
+            }
+        }
+    }
+    free(probs);
+    return (float)(total_loss / (double)valid);
+}
+
 AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem *item,
                                              int recurrent_steps, int run_backward,
                                              uint64_t flow_seed) {
@@ -848,8 +933,10 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
 
     int valid_text = 0;
     if (item->target_tokens) {
-        rep.text_ce_loss = ama10_cross_entropy_forward_backward(
-            dlogits, m->logits_buf, item->target_tokens, T, V, &valid_text);
+        rep.text_ce_loss = ama10_ce_t2bkd_forward_backward(
+            dlogits, m->logits_buf, item->target_tokens, T, V,
+            item->kd_toks, item->kd_probs, item->kd_len, item->kd_k, item->kd_alpha,
+            &valid_text);
         if (run_backward && valid_text > 0) {
             ama10_linear_backward(do_out, m->dw_lm, NULL, dlogits, m->o_out_buf, m->w_lm, T, D, V, 0, 0);
         }
@@ -1386,7 +1473,10 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
         float txt_l = 0.0f, mtp_l = 0.0f, vis_l = 0.0f, aud_l = 0.0f, g3_l = 0.0f, jepa_l = 0.0f;
         int valid_text = 0;
         if (it->target_tokens) {
-            txt_l = ama10_cross_entropy_forward_backward(dlog_b, logits_b, it->target_tokens, Tb, V, &valid_text);
+            txt_l = ama10_ce_t2bkd_forward_backward(
+                dlog_b, logits_b, it->target_tokens, Tb, V,
+                it->kd_toks, it->kd_probs, it->kd_len, it->kd_k, it->kd_alpha,
+                &valid_text);
             if (use_mtp && Tb > 2 && valid_text > 2) {
                 int *tgt2 = (int *)malloc((size_t)Tb * sizeof(int));
                 int *tgt3 = (int *)malloc((size_t)Tb * sizeof(int));

@@ -69,6 +69,22 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
                                    float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
                                    AMA10BatchItem *out_item);
 
+/*
+ * AMA-10 Sparse Top-K Byte-Level Knowledge Distillation Shard (.ama10k)
+ * Stores Exact Token-to-Byte Prefix Marginalization (T2B-KD) soft targets aligned to .ama10d records.
+ */
+typedef struct {
+    uint32_t  n_records;
+    uint32_t  top_k;
+    uint64_t *offsets;   /* [n_records] byte offset into blob (UINT64_MAX if none) */
+    uint8_t  *blob;      /* packed payloads: [uint16 n_pos][toks[n_pos*K]][probs[n_pos*K]] */
+    size_t    blob_size;
+} AMA10KDShard;
+
+int  ama10_kd_load(AMA10KDShard *kd, const char *path);
+void ama10_kd_free(AMA10KDShard *kd);
+void ama10_kd_attach_item(const AMA10KDShard *kd, uint32_t rec_idx, float alpha, AMA10BatchItem *item);
+
 #ifdef __cplusplus
 }
 #endif

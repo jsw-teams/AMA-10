@@ -305,4 +305,80 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     out_item->geo3d_in = geo3d_in;
     out_item->geo3d_target = geo3d_tgt;
     out_item->geo3d_has_target = geo3d_has;
+    out_item->kd_toks = NULL;
+    out_item->kd_probs = NULL;
+    out_item->kd_len = 0;
+    out_item->kd_k = 0;
+    out_item->kd_alpha = 0.0f;
+}
+
+/* ---------------- Sparse Top-K T2B-KD Teacher Shard (.ama10k) ---------------- */
+
+static const char AMA10KD_MAGIC[8] = { 'A','M','A','1','0','K','D','1' };
+
+int ama10_kd_load(AMA10KDShard *kd, const char *path) {
+    memset(kd, 0, sizeof(*kd));
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+
+    char magic[8];
+    uint64_t blob_sz = 0;
+    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, AMA10KD_MAGIC, 8) != 0) {
+        fclose(fp);
+        return -2;
+    }
+    if (fread(&kd->n_records, sizeof(uint32_t), 1, fp) != 1 ||
+        fread(&kd->top_k,     sizeof(uint32_t), 1, fp) != 1 ||
+        fread(&blob_sz,       sizeof(uint64_t), 1, fp) != 1) {
+        fclose(fp);
+        return -3;
+    }
+    if (kd->n_records == 0 || kd->top_k == 0 || kd->top_k > 32) {
+        fclose(fp);
+        return -4;
+    }
+
+    kd->offsets = (uint64_t *)malloc((size_t)kd->n_records * sizeof(uint64_t));
+    if (!kd->offsets || fread(kd->offsets, sizeof(uint64_t), kd->n_records, fp) != kd->n_records) {
+        ama10_kd_free(kd);
+        fclose(fp);
+        return -5;
+    }
+
+    kd->blob_size = (size_t)blob_sz;
+    if (kd->blob_size > 0) {
+        kd->blob = (uint8_t *)malloc(kd->blob_size);
+        if (!kd->blob || fread(kd->blob, 1, kd->blob_size, fp) != kd->blob_size) {
+            ama10_kd_free(kd);
+            fclose(fp);
+            return -6;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+void ama10_kd_free(AMA10KDShard *kd) {
+    free(kd->offsets);
+    free(kd->blob);
+    memset(kd, 0, sizeof(*kd));
+}
+
+void ama10_kd_attach_item(const AMA10KDShard *kd, uint32_t rec_idx, float alpha, AMA10BatchItem *item) {
+    if (!kd || !kd->offsets || !kd->blob || alpha <= 0.0f) return;
+    if (rec_idx >= kd->n_records) return;
+    uint64_t off = kd->offsets[rec_idx];
+    if (off == UINT64_MAX || off + 2 > (uint64_t)kd->blob_size) return;
+
+    uint16_t n_pos = 0;
+    memcpy(&n_pos, kd->blob + off, sizeof(uint16_t));
+    size_t K = (size_t)kd->top_k;
+    size_t pay_len = (size_t)n_pos * K;
+    if (off + 2 + 2 * pay_len > (uint64_t)kd->blob_size) return;
+
+    item->kd_toks  = kd->blob + off + 2;
+    item->kd_probs = kd->blob + off + 2 + pay_len;
+    item->kd_len   = (int)n_pos;
+    item->kd_k     = (int)K;
+    item->kd_alpha = alpha;
 }

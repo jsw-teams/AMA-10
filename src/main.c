@@ -205,11 +205,13 @@ int main(int argc, char **argv) {
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
     float ema_decay = 0.0f;
+    float kd_alpha = 0.65f;
     const char *ckpt_path = "ama10_ckpt.ama10";
     const char *resume_path = NULL;
     const char *out_path = NULL;
     const char *export_q_path = NULL;
     const char *data_path = NULL;
+    const char *kd_path = NULL;
     const char *val_path = NULL;
     const char *report_path = NULL;
     const char *prompt = "AMA-10:";
@@ -235,6 +237,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ema") == 0 && i + 1 < argc) ema_decay = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--kd-shard") == 0 && i + 1 < argc) kd_path = argv[++i];
+        else if (strcmp(argv[i], "--kd-alpha") == 0 && i + 1 < argc) kd_alpha = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) resume_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
@@ -304,6 +308,26 @@ int main(int argc, char **argv) {
                        ds.n_records, ds.n_languages, ds.vision_patch_dim, ds.audio_frame_dim, ds.geo3d_patch_dim, data_path);
             } else {
                 fprintf(stderr, "[Error] Failed to load dataset shard: %s\n", data_path);
+                return 1;
+            }
+        }
+
+        AMA10KDShard kd_shard;
+        memset(&kd_shard, 0, sizeof(kd_shard));
+        int has_kd = 0;
+        if (kd_path) {
+            if (ama10_kd_load(&kd_shard, kd_path) == 0) {
+                has_kd = 1;
+                uint32_t covered = 0;
+                for (uint32_t qi = 0; qi < kd_shard.n_records; ++qi) {
+                    if (kd_shard.offsets[qi] != UINT64_MAX) covered++;
+                }
+                printf("[T2B-KD] Loaded sparse Top-%u byte teacher shard (%u/%u records covered, %.1f MB, alpha=%.2f) <- %s\n",
+                       kd_shard.top_k, covered, kd_shard.n_records,
+                       (double)kd_shard.blob_size / (1024.0 * 1024.0), kd_alpha, kd_path);
+            } else {
+                fprintf(stderr, "[Error] Failed to load T2B-KD shard: %s\n", kd_path);
+                if (has_ds) ama10_dataset_free(&ds);
                 return 1;
             }
         }
@@ -449,6 +473,7 @@ int main(int argc, char **argv) {
                                                       sc->aud_in, sc->aud_tgt, sc->aud_has,
                                                       sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &batch_items[b]);
                         assign_labelfree_role_channel(&batch_items[b], sc->role, batch_ids[b]);
+                        if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &batch_items[b]);
                     } else {
                         build_fallback_sample((int)batch_ids[b], &m.cfg,
                                               sc->mod, sc->toks, sc->tgts,
@@ -504,6 +529,7 @@ int main(int argc, char **argv) {
                                                       sc->aud_in, sc->aud_tgt, sc->aud_has,
                                                       sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &item);
                         assign_labelfree_role_channel(&item, sc->role, batch_ids[b]);
+                        if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &item);
                     } else {
                         build_fallback_sample((int)batch_ids[b], &m.cfg,
                                               sc->mod, sc->toks, sc->tgts,
@@ -634,6 +660,7 @@ int main(int argc, char **argv) {
         for (int b = 0; b < n_scratches; ++b) scratch_free(&scratches[b]);
         free(workers);
         free(scratches);
+        if (has_kd) ama10_kd_free(&kd_shard);
         if (has_ds) ama10_dataset_free(&ds);
         if (ama10_ocl_is_enabled()) {
             AMA10OpenCLInfo gi = ama10_ocl_get_info();

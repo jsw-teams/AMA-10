@@ -105,6 +105,13 @@ typedef struct {
     float         *geo3d_in;        /* [T * P_3d] input 3D XYZRGB point-patch at t    */
     float         *geo3d_target;    /* [T * P_3d] target 3D point-patch to generate   */
     int           *geo3d_has_target;/* [T] 1 if 3D flow loss applies at t             */
+
+    /* Optional Exact Token-to-Byte Prefix Marginalization Distillation (T2B-KD) soft targets */
+    const uint8_t *kd_toks;         /* [kd_len * kd_k] Top-K teacher UTF-8 byte IDs   */
+    const uint8_t *kd_probs;        /* [kd_len * kd_k] Quantized probs in [0..255]    */
+    int            kd_len;          /* Number of text byte positions covered          */
+    int            kd_k;            /* Top-K per position (e.g. 8)                    */
+    float          kd_alpha;        /* Blend weight: (1-a)*CE + a*T2B-KD (0=pure CE)  */
 } AMA10BatchItem;
 
 typedef struct {

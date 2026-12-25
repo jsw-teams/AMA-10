@@ -781,6 +781,78 @@ static void test_function_preserving_upcycle(void) {
     ama10_model_free(&src);
 }
 
+/* 11. Exact Token-to-Byte Prefix Marginalization Distillation (T2B-KD) Analytical Gradcheck & .ama10k */
+static void test_t2b_kd_gradcheck(void) {
+    printf("\n[Test 11] Exact T2B-KD Sparse Byte Distillation Analytical Gradcheck & .ama10k Roundtrip\n");
+    AMA10Config cfg = ama10_config_preset(AMA10_PRESET_MICRO);
+    cfg.recurrent_steps = 2;
+    cfg.mtp_loss_weight = 0.0f;
+    cfg.jepa_loss_weight = 0.0f;
+    cfg.ratio_loss_weight = 0.0f;
+    AMA10Model m;
+    ama10_model_init(&m, &cfg);
+
+    /* Create a tiny valid .ama10k file with 2 records (rec 0 covered, rec 1 empty) */
+    const uint16_t n_pos = 6;
+    const uint32_t top_k = 4;
+    uint8_t toks_k[24]  = { 'H','A','B','C',  'e','a','i','o',  'l','r','n','t',
+                            'l','o','e','s',  'o','a','u','i',  '!','.','?',' ' };
+    uint8_t probs_k[24] = { 180,40,20,15,     190,30,20,15,     170,40,25,20,
+                            200,25,15,15,     185,35,20,15,     160,50,30,15 };
+    FILE *fp = fopen("test_kd_tmp.ama10k", "wb");
+    const char magic[8] = { 'A','M','A','1','0','K','D','1' };
+    uint32_t n_rec = 2;
+    uint64_t blob_sz = 2 + 2 * (uint64_t)n_pos * top_k;
+    uint64_t offs[2] = { 0ULL, UINT64_MAX };
+    fwrite(magic, 1, 8, fp);
+    fwrite(&n_rec, sizeof(uint32_t), 1, fp);
+    fwrite(&top_k, sizeof(uint32_t), 1, fp);
+    fwrite(&blob_sz, sizeof(uint64_t), 1, fp);
+    fwrite(offs, sizeof(uint64_t), 2, fp);
+    fwrite(&n_pos, sizeof(uint16_t), 1, fp);
+    fwrite(toks_k, 1, 24, fp);
+    fwrite(probs_k, 1, 24, fp);
+    fclose(fp);
+
+    AMA10KDShard kd;
+    int lrc = ama10_kd_load(&kd, "test_kd_tmp.ama10k");
+    remove("test_kd_tmp.ama10k");
+
+    int T = 8;
+    int mod[8] = {0};
+    int toks[8] = { AMA10_TOK_BOS, 'H','e','l','l','o','!', AMA10_TOK_EOS };
+    int tgts[8] = { 'H','e','l','l','o','!', AMA10_TOK_EOS, -1 };
+    AMA10BatchItem item;
+    memset(&item, 0, sizeof(item));
+    item.T = T; item.mod = mod; item.tokens = toks; item.target_tokens = tgts;
+    ama10_kd_attach_item(&kd, 0, 0.70f, &item);
+
+    ama10_param_zero_grad(&m.params);
+    AMA10LossReport base = ama10_model_forward_backward(&m, &item, 2, 1, 0);
+
+    float max_err = 0.0f;
+    const float eps = 2e-3f;
+    for (int idx = 0; idx < 6; ++idx) {
+        size_t wi = (size_t)('H') * (size_t)cfg.d_model + (size_t)idx;
+        float ana = m.dw_lm[wi];
+        float orig = m.w_lm[wi];
+        m.w_lm[wi] = orig + eps;
+        float lp = ama10_model_forward_backward(&m, &item, 2, 0, 0).total_loss;
+        m.w_lm[wi] = orig - eps;
+        float lm = ama10_model_forward_backward(&m, &item, 2, 0, 0).total_loss;
+        m.w_lm[wi] = orig;
+        float num = (lp - lm) / (2.0f * eps);
+        float err = fabsf(num - ana);
+        if (err > max_err) max_err = err;
+    }
+    CHECK(lrc == 0 && item.kd_len == 6 && base.text_ce_loss > 0.0f && max_err < 5e-4f,
+          "Sparse Top-K T2B-KD .ama10k roundtrip & analytical gradcheck exact (loss=%.3f, max_err=%.2e)",
+          base.text_ce_loss, max_err);
+
+    ama10_kd_free(&kd);
+    ama10_model_free(&m);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  AMA-10 (%s) Pure-C11 Verification & Gradient-Check Suite\n", AMA10_VERSION_STR);
@@ -797,6 +869,7 @@ int main(void) {
     test_anti_injection_and_jepa();
     test_batched_gpu_parity();
     test_function_preserving_upcycle();
+    test_t2b_kd_gradcheck();
 
     printf("\n============================================================\n");
     if (g_failures == 0) {

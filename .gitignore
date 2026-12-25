@@ -11,11 +11,14 @@ build/
 
 # Large checkpoints, datasets, generated media
 data/
+.venv_kd/
 *.ama10
 *.ama10q
 *.ama10d
+*.ama10k
 *.ppm
 *.wav
+*.ply
 *.bin
 
 # Secrets & environment

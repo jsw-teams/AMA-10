@@ -254,7 +254,7 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
                gentle 0.002 contraction on 3D skip matrices to prevent 16-step free-running drift! */
             float wd = opt->cfg.weight_decay;
             if (p->name && strstr(p->name, ".w_skip") != NULL) {
-                wd = (strstr(p->name, "geo3d") != NULL) ? 0.002f : 0.0f;
+                wd = (strstr(p->name, "geo3d") != NULL) ? 0.004f : 0.0f;
             }
             float decay = 1.0f - lr * wd;
             float *v = opt->v_buf[i];
