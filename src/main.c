@@ -523,6 +523,13 @@ int main(int argc, char **argv) {
                        avg_rat, sum_M / batch_size, sum_T / batch_size, gnorm);
                 fflush(stdout);
             }
+            if (s >= 2000 && s % 2000 == 0 && s < steps) {
+                const char *save_mid = out_path ? out_path : ckpt_path;
+                if (ama10_save_checkpoint(&m, save_mid) == 0) {
+                    printf("  [AutoSave] Step %d checkpoint saved -> %s\n", s, save_mid);
+                    fflush(stdout);
+                }
+            }
         }
 
         double wall_t1 = 0.0;

@@ -65,9 +65,12 @@ static void flow_head_init(AMA10FlowHead *fh, int in_dim, int cond_dim, int hidd
     fh->db2      = find_grad(params, fh->b2);
 }
 
-#define AMA10_SRRF_SIGMA   0.05f
-#define AMA10_SRRF_MAX_RES 0.45f
-#define AMA10_DF_SIGMA     0.025f /* Diffusion Forcing noise on prev_spec for contractive rollout immunity */
+#define AMA10_SRRF_SIGMA     0.05f
+#define AMA10_SRRF_SIGMA_AUD 0.015f /* Low ODE noise floor for quiet speech frames (RMS ~0.07) */
+#define AMA10_SRRF_MAX_RES   0.45f
+#define AMA10_DF_SIGMA_VIS   0.012f /* Amplitude-matched Diffusion Forcing for 50%-overlap 2D Vision */
+#define AMA10_DF_SIGMA_AUD   0.004f /* Quiet-speech-safe Diffusion Forcing for 75%-overlap 1D Audio  */
+#define AMA10_DF_SIGMA_3D    0.045f /* Strongly contractive Diffusion Forcing for centered 3D rollout*/
 
 /* Consistent 2D Raster-Scan Causal Neighbors (grid_w = 4):
    prev1 = ALWAYS exact LEFT neighbor (gx > 0 ? p - 1 : -1)
@@ -103,7 +106,7 @@ static inline uint32_t fnv1a_ng3(int b0, int b1, int b2, int buckets) {
 static float flow_head_step(const AMA10FlowHead *fh,
                             const float *y_target, const float *cond,
                             const float *prev_spec, const float *prev2_spec,
-                            float tau, const float *noise,
+                            float df_sigma, float tau, const float *noise,
                             float loss_scale, int run_backward,
                             float *dcond_accum) {
     int P = fh->in_dim;
@@ -125,21 +128,22 @@ static float flow_head_step(const AMA10FlowHead *fh,
        (prev1_df = prev1 + sigma_df * noise -> enforces contractive W_skip + W_skip2, zero 3D/2D drift!) */
     ama10_linear_forward(mu_hat, cond, fh->w_mu, fh->b_mu, 1, D, P, 0, 0);
     if (prev_spec) {
-        for (int i = 0; i < P; ++i) prev1_df[i] = prev_spec[i] + AMA10_DF_SIGMA * noise[i];
+        for (int i = 0; i < P; ++i) prev1_df[i] = prev_spec[i] + df_sigma * noise[i];
         ama10_linear_forward(skip_mu, prev1_df, fh->w_skip, NULL, 1, P, P, 0, 0);
         for (int i = 0; i < P; ++i) mu_hat[i] += skip_mu[i];
     }
     if (prev2_spec) {
-        for (int i = 0; i < P; ++i) prev2_df[i] = prev2_spec[i] - AMA10_DF_SIGMA * noise[P - 1 - i];
+        for (int i = 0; i < P; ++i) prev2_df[i] = prev2_spec[i] - df_sigma * noise[P - 1 - i];
         ama10_linear_forward(skip_mu, prev2_df, fh->w_skip2, NULL, 1, P, P, 0, 0);
         for (int i = 0; i < P; ++i) mu_hat[i] += skip_mu[i];
     }
 
     /* Stage B: Variance-matched bounded residual flow input */
+    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : AMA10_SRRF_SIGMA;
     flow_time_embedding(tau, t_emb, D);
     for (int i = 0; i < P; ++i) {
         float r1 = y_target[i] - mu_hat[i];
-        cat_in[i] = (1.0f - tau) * (AMA10_SRRF_SIGMA * noise[i]) + tau * r1;
+        cat_in[i] = (1.0f - tau) * (srrf_sigma * noise[i]) + tau * r1;
     }
     for (int d = 0; d < D; ++d) {
         cat_in[P + d] = cond[d] + t_emb[d];
@@ -253,7 +257,8 @@ void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
     }
 
     /* Stage B: Singularity-free bounded Heun residual relaxation (zero 1/(1-t) explosion!) */
-    for (int i = 0; i < P; ++i) r[i] = AMA10_SRRF_SIGMA * ama10_rng_normal(rng);
+    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : AMA10_SRRF_SIGMA;
+    for (int i = 0; i < P; ++i) r[i] = srrf_sigma * ama10_rng_normal(rng);
 
     float dt = 1.0f / (float)steps;
     for (int s = 0; s < steps; ++s) {
@@ -744,7 +749,7 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
                                   ? (vis_spec_in + (size_t)t2 * Pv) : NULL;
             sum_v += flow_head_step(&m->vis_flow, vt_spec,
                                     m->o_out_buf + (size_t)t * D,
-                                    prev_vs, prev2_vs,
+                                    prev_vs, prev2_vs, AMA10_DF_SIGMA_VIS,
                                     tau, noise, inv_nv, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
@@ -770,7 +775,7 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
                                   ? (aud_spec_in + (size_t)(t - 1) * Pa) : NULL;
             sum_a += flow_head_step(&m->aud_flow, at_spec,
                                     m->o_out_buf + (size_t)t * D,
-                                    prev_as, prev2_as,
+                                    prev_as, prev2_as, AMA10_DF_SIGMA_AUD,
                                     tau, noise, inv_na, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
@@ -797,7 +802,7 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
                                   ? (geo3d_spec_in + (size_t)(t - 1) * P3d) : NULL;
             sum_3 += flow_head_step(&m->geo3d_flow, gt_spec,
                                     m->o_out_buf + (size_t)t * D,
-                                    prev_3s, prev2_3s,
+                                    prev_3s, prev2_3s, AMA10_DF_SIGMA_3D,
                                     tau, noise, inv_n3, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
@@ -1267,7 +1272,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                                          it->mod[t2] == AMA10_MOD_VISION && it->vis_in)
                                       ? (ws->vis_spec_cat + (size_t)(toff + t2) * Pv) : NULL;
                 sv += flow_head_step(&wk->vis_flow, vt_spec, o_out_b + (size_t)t * D,
-                                     prev_vs, prev2_vs,
+                                     prev_vs, prev2_vs, AMA10_DF_SIGMA_VIS,
                                      tau, noise, inv_nv, run_backward,
                                      run_backward ? (do_b + (size_t)t * D) : NULL);
             }
@@ -1292,7 +1297,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                                          it->mod[t - 1] == AMA10_MOD_AUDIO && it->aud_in)
                                       ? (ws->aud_spec_cat + (size_t)(toff + t - 1) * Pa) : NULL;
                 sa += flow_head_step(&wk->aud_flow, at_spec, o_out_b + (size_t)t * D,
-                                     prev_as, prev2_as,
+                                     prev_as, prev2_as, AMA10_DF_SIGMA_AUD,
                                      tau, noise, inv_na, run_backward,
                                      run_backward ? (do_b + (size_t)t * D) : NULL);
             }
@@ -1318,7 +1323,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                                          it->mod[t - 1] == AMA10_MOD_3D && it->geo3d_in)
                                       ? (ws->geo3d_spec_cat + (size_t)(toff + t - 1) * P3d) : NULL;
                 s3 += flow_head_step(&wk->geo3d_flow, gt_spec, o_out_b + (size_t)t * D,
-                                     prev_3s, prev2_3s,
+                                     prev_3s, prev2_3s, AMA10_DF_SIGMA_3D,
                                      tau, noise, inv_n3, run_backward,
                                      run_backward ? (do_b + (size_t)t * D) : NULL);
             }

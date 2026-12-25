@@ -250,9 +250,12 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
             float b1 = opt->cfg.beta1;
             float b2 = opt->cfg.beta2;
             float eps = opt->cfg.eps;
-            /* Zero weight decay on causal spectral skip matrices (w_skip / w_skip2) so exact
-               75%-overlap Audio & 50%-overlap Vision shift operators never erode! */
-            float wd = (p->name && strstr(p->name, ".w_skip") != NULL) ? 0.0f : opt->cfg.weight_decay;
+            /* Zero weight decay on Vision/Audio causal skip matrices (preserves exact shift operators);
+               gentle 0.002 contraction on 3D skip matrices to prevent 16-step free-running drift! */
+            float wd = opt->cfg.weight_decay;
+            if (p->name && strstr(p->name, ".w_skip") != NULL) {
+                wd = (strstr(p->name, "geo3d") != NULL) ? 0.002f : 0.0f;
+            }
             float decay = 1.0f - lr * wd;
             float *v = opt->v_buf[i];
 

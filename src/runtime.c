@@ -84,17 +84,30 @@ static int sample_nucleus_with_entropy(const float *logits, int V,
     float *adj = ama10_alloc_f32((size_t)V);
     memcpy(adj, logits, (size_t)V * sizeof(float));
 
-    if (rep_penalty > 1.0f && n_recent > 0) {
-        int start = n_recent > 32 ? (n_recent - 32) : 0;
-        for (int i = start; i < n_recent; ++i) {
-            int t = recent_toks[i];
-            if (t >= 0 && t < V && t != ' ') {
-                if (adj[t] > 0.0f) adj[t] /= rep_penalty;
-                else adj[t] *= rep_penalty;
+    /* Byte-Level 3-Gram & 4-Gram Sequence Repetition Penalty:
+       NEVER penalizes single UTF-8 lead bytes (0xD0/0xD1 Cyrillic, 0xD8/0xD9 Arabic, 0xE3 Japanese,
+       0xE4..0xE9 CJK) or frequent letters ('e','t','a'); ONLY penalizes repeating 3/4-byte sequences! */
+    if (rep_penalty > 1.0f && n_recent >= 3) {
+        int start = n_recent > 96 ? (n_recent - 96) : 0;
+        int p2 = recent_toks[n_recent - 2];
+        int p1 = recent_toks[n_recent - 1];
+        unsigned char pen_seen[AMA10_VOCAB_SIZE];
+        memset(pen_seen, 0, sizeof(pen_seen));
+        for (int i = start; i <= n_recent - 3; ++i) {
+            if (recent_toks[i] == p2 && recent_toks[i + 1] == p1) {
+                int cand = recent_toks[i + 2];
+                if (cand >= 0 && cand < V && !pen_seen[cand]) {
+                    pen_seen[cand] = 1;
+                    float strong_pen = rep_penalty * 1.15f;
+                    if (n_recent >= 4 && i >= 1 && recent_toks[i - 1] == recent_toks[n_recent - 3]) {
+                        strong_pen = rep_penalty * 1.40f;
+                    }
+                    if (adj[cand] > 0.0f) adj[cand] /= strong_pen;
+                    else adj[cand] *= strong_pen;
+                }
             }
         }
         /* Prevent runaway whitespace loops while allowing normal single inter-word spaces */
-        if (recent_toks[n_recent - 1] == ' ') adj[' '] -= 2.5f;
         if (n_recent >= 2 && recent_toks[n_recent - 1] == ' ' && recent_toks[n_recent - 2] == ' ') adj[' '] = -1e9f;
         if (n_recent >= 2 && recent_toks[n_recent - 1] == '\n' && recent_toks[n_recent - 2] == '\n') adj['\n'] = -1e9f;
     }
@@ -166,7 +179,17 @@ int ama10_generate_role_isolated(AMA10Model *m, const char *external_input_utf8,
     int *mods  = (int *)calloc((size_t)max_T, sizeof(int));
     int *roles = (int *)calloc((size_t)max_T, sizeof(int));
 
-    int n = ama10_utf8_encode(external_input_utf8, toks, max_T - 2, 1, 0);
+    int n = ama10_utf8_encode(external_input_utf8, toks, max_T - 3, 1, 0);
+    /* Align question prompts with label-free Q\nA out-of-band role boundary (EXTERNAL ends at '\n') */
+    if (n >= 2) {
+        int last_b = toks[n - 1];
+        int is_q = (last_b == '?') ||
+                   (n >= 4 && toks[n - 3] == 0xEF && toks[n - 2] == 0xBC && toks[n - 1] == 0x9F) || /* ？ */
+                   (n >= 3 && toks[n - 2] == 0xD8 && toks[n - 1] == 0x9F);                          /* ؟ */
+        if (is_q && n < max_T - 2) {
+            toks[n++] = '\n';
+        }
+    }
     /* Every byte from external input is strictly tagged AMA10_ROLE_EXTERNAL out-of-band */
     for (int i = 0; i < n; ++i) roles[i] = AMA10_ROLE_EXTERNAL;
 
