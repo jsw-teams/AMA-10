@@ -135,12 +135,12 @@ static void scratch_free(BatchScratch *s) {
 }
 
 /* Assign label-free Out-of-Band Structural Role Channel:
-   ONLY split EXTERNAL->MODEL at a true natural newline boundary (Q\nA or multi-paragraph turn);
-   continuous single-paragraph prose stays cleanly AMA10_ROLE_RAW (zero arbitrary mid-word cuts!). */
+   50% of natural-newline records use EXTERNAL->MODEL, 50% stay RAW (aligns both chat & raw prose);
+   continuous single-paragraph prose always stays cleanly AMA10_ROLE_RAW (zero arbitrary mid-word cuts!). */
 static void assign_labelfree_role_channel(AMA10BatchItem *item, int *role_buf, uint32_t rec_id) {
     int T = item->T;
     int split = -1;
-    if (T >= 20 && (rec_id & 3U) != 0U) {
+    if (T >= 20 && (rec_id & 1U) != 0U) {
         for (int t = 8; t < (T * 2) / 3; ++t) {
             if (item->mod[t] == AMA10_MOD_TEXT && item->tokens[t] == '\n') {
                 split = t;
@@ -204,6 +204,7 @@ int main(int argc, char **argv) {
     int upcycle_bdec = 0;
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
+    float ema_decay = 0.0f;
     const char *ckpt_path = "ama10_ckpt.ama10";
     const char *resume_path = NULL;
     const char *out_path = NULL;
@@ -233,6 +234,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--upcycle-bdec") == 0 && i + 1 < argc) upcycle_bdec = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--ema") == 0 && i + 1 < argc) ema_decay = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) resume_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
@@ -398,6 +400,19 @@ int main(int argc, char **argv) {
         int qat_switch_step = progressive_qat ? (int)(steps * 0.65f) : -1;
         int qat_engaged = 0;
 
+        /* Optional Exponential Moving Average (EMA) Weight Averaging over cooldown half of training */
+        int use_ema = (ema_decay > 0.0f && ema_decay < 1.0f) ? 1 : 0;
+        int ema_start_step = steps / 2;
+        int ema_active = 0;
+        float **ema_bufs = NULL;
+        if (use_ema) {
+            ema_bufs = (float **)calloc(m.params.count, sizeof(float *));
+            for (size_t i = 0; i < m.params.count; ++i) {
+                ema_bufs[i] = ama10_alloc_f32(m.params.items[i].numel);
+            }
+            printf("[Train] EMA Weight Averaging enabled (decay=%.4f, starts at step %d)\n", ema_decay, ema_start_step);
+        }
+
         uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
         AMA10Rng shuf_rng;
         uint64_t shuf_seed = m.cfg.seed ^ 0x55AAULL;
@@ -530,6 +545,27 @@ int main(int argc, char **argv) {
             double po0 = omp_get_wtime();
 #endif
             float gnorm = ama10_optim_step(&opt, &m.params, lr_scale);
+            if (use_ema && s >= ema_start_step) {
+                if (!ema_active) {
+                    ema_active = 1;
+                    for (size_t i = 0; i < m.params.count; ++i) {
+                        memcpy(ema_bufs[i], m.params.items[i].data, m.params.items[i].numel * sizeof(float));
+                    }
+                } else {
+                    float om = 1.0f - ema_decay;
+                    int np = (int)m.params.count;
+                    int pi;
+#ifdef AMA10_USE_OPENMP
+                    #pragma omp parallel for schedule(dynamic)
+#endif
+                    for (pi = 0; pi < np; ++pi) {
+                        float *eb = ema_bufs[pi];
+                        const float *wp = m.params.items[pi].data;
+                        size_t nn = m.params.items[pi].numel;
+                        for (size_t j = 0; j < nn; ++j) eb[j] = ema_decay * eb[j] + om * wp[j];
+                    }
+                }
+            }
 #ifdef AMA10_USE_OPENMP
             double po1 = omp_get_wtime();
             if (getenv("AMA10_PROFILE")) {
@@ -566,6 +602,16 @@ int main(int argc, char **argv) {
                (elapsed * 1000.0) / (double)(steps > 0 ? steps : 1),
                (double)(steps * batch_size) / (elapsed > 1e-4 ? elapsed : 1e-4));
 
+        if (use_ema && ema_active) {
+            for (size_t i = 0; i < m.params.count; ++i) {
+                memcpy(m.params.items[i].data, ema_bufs[i], m.params.items[i].numel * sizeof(float));
+            }
+            printf("[EMA] Applied cooldown EMA weights (decay=%.4f) for final checkpoint!\n", ema_decay);
+        }
+        if (ema_bufs) {
+            for (size_t i = 0; i < m.params.count; ++i) free(ema_bufs[i]);
+            free(ema_bufs);
+        }
         const char *save_to = out_path ? out_path : ckpt_path;
         if (ama10_save_checkpoint(&m, save_to) == 0) {
             printf("[Save] Saved full checkpoint -> %s\n", save_to);
