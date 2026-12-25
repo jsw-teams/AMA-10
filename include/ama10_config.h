@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.20"
+#define AMA10_VERSION_STR "2026.12.21"
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +79,7 @@ typedef struct {
     int ngram2_buckets;     /* Zero-tokenizer 2-byte FNV-1a hash embedding table  */
     int ngram3_buckets;     /* Zero-tokenizer 3-byte FNV-1a hash embedding table  */
     uint64_t seed;          /* Deterministic PRNG seed for random weight init     */
+    int n_byte_dec_layers;  /* Byte-level decoder depth (1=GDN, 2=GDN+FlashGQA!)  */
 } AMA10Config;
 
 static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
@@ -96,6 +97,7 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     cfg.ngram2_buckets     = 0;
     cfg.ngram3_buckets     = 0;
     cfg.seed               = 20261221ULL;
+    cfg.n_byte_dec_layers  = 1;
 
     switch (preset) {
         case AMA10_PRESET_MICRO:

@@ -125,8 +125,15 @@ void ama10_model_free(AMA10Model *m);
 void ama10_model_set_qat_mode(AMA10Model *m, int use_qat, int use_hadamard);
 void ama10_model_print_summary(const AMA10Model *m);
 
+/* Function-Preserving Interleaved Identity Upcycling (LLaMA-Pro / AMA-10 Hybrid GDN:GQA + Byte-GQA):
+   Expands core layers and/or byte-decoder depth with exact identity residual init (wo=0, w_down=0),
+   guaranteeing bit-identical forward predictions at step 0 while multiplying active capacity. */
+int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
+                             int new_core_layers, int new_byte_dec_layers);
+
 /* Parallel mini-batch worker clone: shares master weights read-only, owns private grads & caches */
 void ama10_worker_init(AMA10Model *worker, const AMA10Model *master);
+void ama10_worker_trim_batched_gpu(AMA10Model *worker);
 void ama10_worker_free(AMA10Model *worker);
 void ama10_worker_reduce_grads(AMA10Model *master, AMA10Model *workers, int n_workers, float scale);
 

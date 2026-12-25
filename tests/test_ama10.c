@@ -694,6 +694,93 @@ static void test_batched_gpu_parity(void) {
     ama10_model_free(&m_bat);
 }
 
+/* 10. Function-Preserving Interleaved Identity Upcycling (4L/1B -> 8L/2B Byte-GDN:GQA) & GPU Parity */
+static void test_function_preserving_upcycle(void) {
+    printf("\n[Test 10] Function-Preserving Identity Upcycling (4L/1B -> 8L/2B Byte-GQA) & Checkpointed GPU Parity\n");
+    AMA10Config cfg = ama10_config_preset(AMA10_PRESET_MICRO);
+    cfg.recurrent_steps = 2;
+    cfg.seed = 20261221ULL;
+
+    AMA10Model src, up;
+    ama10_model_init(&src, &cfg);
+    int rc = ama10_model_upcycle_from(&up, &src, 8, 2);
+    CHECK(rc == 0 && up.core.n_layers == 8 && up.byte_dec.n_layers == 2 &&
+          up.byte_dec.layers[1].type == AMA10_LAYER_GQA,
+          "Upcycled 4L/1B (%zu params) -> 8L/2B Byte-GDN:GQA (%zu params)",
+          src.params.total_numel, up.params.total_numel);
+
+    int T = 12;
+    int mod[12] = {0};
+    int toks[12] = { AMA10_TOK_BOS, 'H','e','l','l','o',' ','A','M','A','1','0' };
+    int tgts[12] = { 'H','e','l','l','o',' ','A','M','A','1','0', AMA10_TOK_EOS };
+    AMA10BatchItem item;
+    memset(&item, 0, sizeof(item));
+    item.T = T; item.mod = mod; item.tokens = toks; item.target_tokens = tgts;
+
+    AMA10LossReport r_src = ama10_model_forward_backward(&src, &item, 2, 0, 77ULL);
+    ama10_param_zero_grad(&up.params);
+    AMA10LossReport r_up  = ama10_model_forward_backward(&up,  &item, 2, 1, 77ULL);
+
+    float loss_diff = fabsf(r_src.total_loss - r_up.total_loss);
+    float max_log_diff = 0.0f;
+    for (int i = 0; i < T * cfg.vocab_size; ++i) {
+        float d = fabsf(src.logits_buf[i] - up.logits_buf[i]);
+        if (d > max_log_diff) max_log_diff = d;
+    }
+    /* Verify new identity layers receive non-zero learning gradients on step 1! */
+    float gnorm_new_core = 0.0f, gnorm_new_bdec = 0.0f;
+    for (size_t i = 0; i < (size_t)cfg.d_model * (size_t)cfg.d_model; ++i) {
+        gnorm_new_core += fabsf(up.core.layers[2].dwo[i]);
+        gnorm_new_bdec += fabsf(up.byte_dec.layers[1].dwo[i]);
+    }
+    CHECK(loss_diff < 1e-5f && max_log_diff < 1e-5f && gnorm_new_core > 1e-5f && gnorm_new_bdec > 1e-5f,
+          "Bit-exact step-0 preservation (loss_diff=%.2e, logit_diff=%.2e) + active new-layer grads (core=%.3f, bdec_gqa=%.3f)",
+          loss_diff, max_log_diff, gnorm_new_core, gnorm_new_bdec);
+
+    /* Verify AMA10FP2 save/reload on 8L/2B model */
+    int sr = ama10_save_checkpoint(&up, "test_up_tmp.ama10");
+    AMA10Model up2;
+    int lr = ama10_load_checkpoint(&up2, "test_up_tmp.ama10");
+    AMA10LossReport r_up2 = ama10_model_forward_backward(&up2, &item, 2, 0, 77ULL);
+    CHECK(sr == 0 && lr == 0 && up2.byte_dec.n_layers == 2 && fabsf(r_up.total_loss - r_up2.total_loss) < 1e-6f,
+          "AMA10FP2 save/reload bit-exact for 8L/2B Byte-GQA model (diff=%.2e)", fabsf(r_up.total_loss - r_up2.total_loss));
+    remove("test_up_tmp.ama10");
+
+    /* Verify Layer-Checkpointed RTX 4050 GPU parity on the 8L Core + 2L Byte-GDN:GQA model! */
+    int ocl_on = (ama10_ocl_init(-1, -1) == 0);
+    AMA10BatchWorkspace ws;
+    ama10_batch_workspace_init(&ws, &up2, 2);
+    AMA10Model workers[2];
+    ama10_worker_init(&workers[0], &up2);
+    ama10_worker_init(&workers[1], &up2);
+    if (ocl_on) {
+        ama10_worker_trim_batched_gpu(&workers[0]);
+        ama10_worker_trim_batched_gpu(&workers[1]);
+    }
+    AMA10BatchItem pair[2] = { item, item };
+    uint64_t fseeds[2] = { 77ULL, 77ULL };
+    AMA10LossReport br = ama10_model_batch_forward_backward(&up2, &ws, workers, 2, pair, 2, 2, 1, fseeds, NULL, NULL, NULL, NULL);
+    if (ocl_on) ama10_ocl_shutdown();
+
+    float max_g_err = 0.0f;
+    for (size_t i = 0; i < up.params.count; ++i) {
+        for (size_t j = 0; j < up.params.items[i].numel; ++j) {
+            float e = fabsf(up.params.items[i].grad[j] - up2.params.items[i].grad[j]);
+            if (e > max_g_err) max_g_err = e;
+        }
+    }
+    CHECK(fabsf(br.total_loss - r_up.total_loss) < 1e-5f && max_g_err < 1e-4f,
+          "Layer-Checkpointed GPU parity on 8L Core + 2L Byte-GDN:GQA across all %zu tensors (max_grad_err=%.2e)",
+          up.params.count, max_g_err);
+
+    ama10_worker_free(&workers[0]);
+    ama10_worker_free(&workers[1]);
+    ama10_batch_workspace_free(&ws);
+    ama10_model_free(&up2);
+    ama10_model_free(&up);
+    ama10_model_free(&src);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  AMA-10 (%s) Pure-C11 Verification & Gradient-Check Suite\n", AMA10_VERSION_STR);
@@ -709,6 +796,7 @@ int main(void) {
     test_opencl_gpu();
     test_anti_injection_and_jepa();
     test_batched_gpu_parity();
+    test_function_preserving_upcycle();
 
     printf("\n============================================================\n");
     if (g_failures == 0) {

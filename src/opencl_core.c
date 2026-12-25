@@ -418,10 +418,11 @@ typedef struct {
 } GPULayerGrad;
 
 typedef struct {
-    const void  *cache_key;
-    int          n_act_slots;
-    int          n_layers;
-    GPULayerAct *acts;
+    const void   *cache_key;
+    int           n_act_slots;
+    int           n_layers;
+    ama10_cl_mem *layer_xin;   /* Layer-Checkpointed VRAM core: ONLY [M_total, D] x_in per (r, l)! */
+    size_t       *c_layer_xin;
     GPULayerGrad *grads;
     ama10_cl_mem z_in, x_pre, pre_rstd, coda_rstd, z_out;
     size_t       c_z_in, c_x_pre, c_pre_rstd, c_coda_rstd, c_z_out;
@@ -443,6 +444,11 @@ typedef struct {
     ama10_cl_kernel k_l2_f, k_l2_b, k_rope;
     ama10_cl_kernel k_clef_f, k_clef_b;
     ama10_cl_kernel k_gqa_f, k_gqa_bdq, k_gqa_bdkv;
+
+    /* Single shared layer activation + GDN state workspace (recomputed per layer in backward -> 7x less VRAM!) */
+    GPULayerAct  recomp;
+    ama10_cl_mem s_gdn_st;
+    size_t       cs_gdn_st;
 
     /* Shared transient scratch buffers (reused across all cores/layers) */
     ama10_cl_mem s_buf_a, s_buf_b, s_ff_act, s_q_tmp, s_k_tmp;
@@ -472,15 +478,10 @@ void ama10_ocl_core_shutdown(void) {
     for (int s = 0; s < g_ce.n_slots; ++s) {
         GPUCoreSlot *sl = &g_ce.slots[s];
         for (int i = 0; i < sl->n_act_slots; ++i) {
-            GPULayerAct *a = &sl->acts[i];
-            rel_mem(&a->x_in); rel_mem(&a->norm1); rel_mem(&a->rstd1);
-            rel_mem(&a->q); rel_mem(&a->k); rel_mem(&a->v);
-            rel_mem(&a->q_norm); rel_mem(&a->k_norm); rel_mem(&a->q_invn); rel_mem(&a->k_invn);
-            rel_mem(&a->a_sig); rel_mem(&a->b_sig); rel_mem(&a->gdn_u); rel_mem(&a->lse);
-            rel_mem(&a->mix_out); rel_mem(&a->post_mix); rel_mem(&a->norm2); rel_mem(&a->rstd2);
-            rel_mem(&a->ff_gate); rel_mem(&a->ff_up);
+            rel_mem(&sl->layer_xin[i]);
         }
-        free(sl->acts);
+        free(sl->layer_xin);
+        free(sl->c_layer_xin);
         for (int l = 0; l < sl->n_layers; ++l) {
             GPULayerGrad *g = &sl->grads[l];
             rel_mem(&g->dg_norm1); rel_mem(&g->dwq); rel_mem(&g->dwk); rel_mem(&g->dwv); rel_mem(&g->dwo);
@@ -497,6 +498,16 @@ void ama10_ocl_core_shutdown(void) {
         }
         rel_mem(&sl->dg_pre); rel_mem(&sl->dg_inj); rel_mem(&sl->dg_coda);
         rel_mem(&sl->m_list); rel_mem(&sl->m_off); rel_mem(&sl->seq_b); rel_mem(&sl->seq_t);
+    }
+    {
+        GPULayerAct *a = &g_ce.recomp;
+        rel_mem(&a->x_in); rel_mem(&a->norm1); rel_mem(&a->rstd1);
+        rel_mem(&a->q); rel_mem(&a->k); rel_mem(&a->v);
+        rel_mem(&a->q_norm); rel_mem(&a->k_norm); rel_mem(&a->q_invn); rel_mem(&a->k_invn);
+        rel_mem(&a->a_sig); rel_mem(&a->b_sig); rel_mem(&a->gdn_u); rel_mem(&a->lse);
+        rel_mem(&a->mix_out); rel_mem(&a->post_mix); rel_mem(&a->norm2); rel_mem(&a->rstd2);
+        rel_mem(&a->ff_gate); rel_mem(&a->ff_up);
+        rel_mem(&g_ce.s_gdn_st);
     }
     rel_mem(&g_ce.s_buf_a); rel_mem(&g_ce.s_buf_b); rel_mem(&g_ce.s_ff_act);
     rel_mem(&g_ce.s_q_tmp); rel_mem(&g_ce.s_k_tmp);
@@ -585,8 +596,10 @@ static GPUCoreSlot *get_core_slot(const void *cache_key, int n_layers, int R) {
         if (g_ce.slots[i].cache_key == cache_key) {
             GPUCoreSlot *sl = &g_ce.slots[i];
             if (sl->n_act_slots < need_acts) {
-                sl->acts = (GPULayerAct *)realloc(sl->acts, (size_t)need_acts * sizeof(GPULayerAct));
-                memset(sl->acts + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(GPULayerAct));
+                sl->layer_xin = (ama10_cl_mem *)realloc(sl->layer_xin, (size_t)need_acts * sizeof(ama10_cl_mem));
+                sl->c_layer_xin = (size_t *)realloc(sl->c_layer_xin, (size_t)need_acts * sizeof(size_t));
+                memset(sl->layer_xin + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(ama10_cl_mem));
+                memset(sl->c_layer_xin + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(size_t));
                 sl->n_act_slots = need_acts;
             }
             if (sl->n_layers < n_layers) {
@@ -603,7 +616,8 @@ static GPUCoreSlot *get_core_slot(const void *cache_key, int n_layers, int R) {
     sl->cache_key = cache_key;
     sl->n_act_slots = need_acts;
     sl->n_layers = n_layers;
-    sl->acts = (GPULayerAct *)calloc((size_t)need_acts, sizeof(GPULayerAct));
+    sl->layer_xin = (ama10_cl_mem *)calloc((size_t)need_acts, sizeof(ama10_cl_mem));
+    sl->c_layer_xin = (size_t *)calloc((size_t)need_acts, sizeof(size_t));
     sl->grads = (GPULayerGrad *)calloc((size_t)n_layers, sizeof(GPULayerGrad));
     return sl;
 }
@@ -796,6 +810,144 @@ static void enq_bias_bwd(ama10_cl_mem db, ama10_cl_mem dy, int M, int H) {
     g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_bias_b, 1, NULL, &gws, &lws, 0, NULL, NULL);
 }
 
+/* Shared single-layer forward executor (used in both forward and backward recompute for 7x less VRAM!) */
+static int run_gpu_layer_forward(const AMA10Layer *ly, const GPUCoreSlot *sl,
+                                 ama10_cl_mem x_in_src, ama10_cl_mem cur_out,
+                                 int B, int M_total, int H, int KVH, int hd, int D, int d_ff,
+                                 float gqa_scale) {
+    GPULayerAct *a = &g_ce.recomp;
+    int is_gdn = (ly->type == AMA10_LAYER_GDN);
+    int kv_dim = KVH * hd;
+    size_t MD    = (size_t)M_total * (size_t)D;
+    size_t MFF   = (size_t)M_total * (size_t)d_ff;
+    int    md_i  = (int)MD;
+    size_t sz_MD = MD * sizeof(float);
+    size_t sz_M  = (size_t)M_total * sizeof(float);
+    size_t sz_FF = MFF * sizeof(float);
+    size_t sz_KV = (size_t)M_total * (size_t)kv_dim * sizeof(float);
+    size_t sz_MH = (size_t)M_total * (size_t)H * sizeof(float);
+    size_t sz_MKV= (size_t)M_total * (size_t)KVH * sizeof(float);
+    size_t sz_k  = is_gdn ? sz_MD : sz_KV;
+    size_t sz_kn_inv = is_gdn ? sz_MH : sz_MKV;
+    size_t sz_gdn_st = (size_t)(M_total + B) * (size_t)H * (size_t)hd * (size_t)hd * sizeof(float);
+
+    if (ama10_ocl_ensure_buf_raw(&a->norm1,    &a->c_norm1,    sz_MD) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->rstd1,    &a->c_rstd1,    sz_M)  != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->v,        &a->c_v,        sz_k)  != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->q_norm,   &a->c_q_norm,   sz_MD) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->k_norm,   &a->c_k_norm,   sz_k)  != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->q_invn,   &a->c_q_invn,   sz_MH) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->k_invn,   &a->c_k_invn,   sz_kn_inv) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->mix_out,  &a->c_mix_out,  sz_MD) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->post_mix, &a->c_post_mix, sz_MD) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->norm2,    &a->c_norm2,    sz_MD) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->rstd2,    &a->c_rstd2,    sz_M)  != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->ff_gate,  &a->c_ff_gate,  sz_FF) != 0 ||
+        ama10_ocl_ensure_buf_raw(&a->ff_up,    &a->c_ff_up,    sz_FF) != 0) {
+        return -2;
+    }
+    if (is_gdn) {
+        if (ama10_ocl_ensure_buf_raw(&a->a_sig,     &a->c_a_sig,  sz_MH)     != 0 ||
+            ama10_ocl_ensure_buf_raw(&a->b_sig,     &a->c_b_sig,  sz_MH)     != 0 ||
+            ama10_ocl_ensure_buf_raw(&a->gdn_u,     &a->c_gdn_u,  sz_MD)     != 0 ||
+            ama10_ocl_ensure_buf_raw(&g_ce.s_gdn_st,&g_ce.cs_gdn_st, sz_gdn_st) != 0) {
+            return -2;
+        }
+    } else {
+        if (ama10_ocl_ensure_buf_raw(&a->q,   &a->c_q,   sz_MD) != 0 ||
+            ama10_ocl_ensure_buf_raw(&a->k,   &a->c_k,   sz_k)  != 0 ||
+            ama10_ocl_ensure_buf_raw(&a->lse, &a->c_lse, sz_MH) != 0) {
+            return -2;
+        }
+    }
+
+    ama10_cl_mem w_gn1 = ama10_ocl_get_weight_raw(ly->g_norm1, (size_t)D * sizeof(float));
+    ama10_cl_mem w_q   = ama10_ocl_get_weight_raw(ly->wq,      (size_t)D * (size_t)D * sizeof(float));
+    ama10_cl_mem w_k   = ama10_ocl_get_weight_raw(ly->wk,      (size_t)(is_gdn ? D : kv_dim) * (size_t)D * sizeof(float));
+    ama10_cl_mem w_v   = ama10_ocl_get_weight_raw(ly->wv,      (size_t)(is_gdn ? D : kv_dim) * (size_t)D * sizeof(float));
+    ama10_cl_mem w_o   = ama10_ocl_get_weight_raw(ly->wo,      (size_t)D * (size_t)D * sizeof(float));
+    ama10_cl_mem w_gn2 = ama10_ocl_get_weight_raw(ly->g_norm2, (size_t)D * sizeof(float));
+    ama10_cl_mem w_g   = ama10_ocl_get_weight_raw(ly->w_gate,  (size_t)d_ff * (size_t)D * sizeof(float));
+    ama10_cl_mem w_u   = ama10_ocl_get_weight_raw(ly->w_up,    (size_t)d_ff * (size_t)D * sizeof(float));
+
+    enq_rmsnorm_fwd(a->norm1, a->rstd1, x_in_src, w_gn1, M_total, D);
+
+    if (is_gdn) {
+        ama10_cl_mem w_a = ama10_ocl_get_weight_raw(ly->wa, (size_t)H * (size_t)D * sizeof(float));
+        ama10_cl_mem b_a = ama10_ocl_get_weight_raw(ly->ba, (size_t)H * sizeof(float));
+        ama10_cl_mem w_b = ama10_ocl_get_weight_raw(ly->wb, (size_t)H * (size_t)D * sizeof(float));
+        ama10_cl_mem b_b = ama10_ocl_get_weight_raw(ly->bb, (size_t)H * sizeof(float));
+
+        enq_sgemm_nt(a->norm1, w_q, NULL, g_ce.s_q_tmp, M_total, D, D, 0);
+        enq_sgemm_nt(a->norm1, w_k, NULL, g_ce.s_k_tmp, M_total, D, D, 0);
+        enq_sgemm_nt(a->norm1, w_v, NULL, a->v, M_total, D, D, 0);
+        enq_l2norm_fwd(a->q_norm, a->q_invn, g_ce.s_q_tmp, M_total * H, hd);
+        enq_l2norm_fwd(a->k_norm, a->k_invn, g_ce.s_k_tmp, M_total * H, hd);
+        enq_sgemm_nt(a->norm1, w_a, b_a, a->a_sig, M_total, D, H, 1);
+        enq_sgemm_nt(a->norm1, w_b, b_b, a->b_sig, M_total, D, H, 1);
+        enq_sigmoid(a->a_sig, M_total * H);
+        enq_sigmoid(a->b_sig, M_total * H);
+
+        size_t slm_bytes = (size_t)hd * (size_t)(hd + 1) * sizeof(float);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  0, sizeof(ama10_cl_mem), &a->q_norm);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  1, sizeof(ama10_cl_mem), &a->k_norm);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  2, sizeof(ama10_cl_mem), &a->v);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  3, sizeof(ama10_cl_mem), &a->a_sig);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  4, sizeof(ama10_cl_mem), &a->b_sig);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  5, sizeof(ama10_cl_mem), &a->gdn_u);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  6, sizeof(ama10_cl_mem), &a->mix_out);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  7, sizeof(ama10_cl_mem), &g_ce.s_gdn_st);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  8, sizeof(ama10_cl_mem), &sl->m_list);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  9, sizeof(ama10_cl_mem), &sl->m_off);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 10, slm_bytes, NULL);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 11, sizeof(int), &H);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 12, sizeof(int), &hd);
+        size_t lws_g = (size_t)hd, gws_g = (size_t)B * (size_t)H * (size_t)hd;
+        g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_gdn_fwd, 1, NULL, &gws_g, &lws_g, 0, NULL, NULL);
+        ama10_ocl_add_stats_raw(1, 6.0 * (double)M_total * (double)H * (double)hd * (double)hd);
+    } else {
+        ama10_cl_mem w_gqn = ama10_ocl_get_weight_raw(ly->gq_norm, (size_t)hd * sizeof(float));
+        ama10_cl_mem w_gkn = ama10_ocl_get_weight_raw(ly->gk_norm, (size_t)hd * sizeof(float));
+        enq_sgemm_nt(a->norm1, w_q, NULL, a->q, M_total, D, D, 0);
+        enq_sgemm_nt(a->norm1, w_k, NULL, a->k, M_total, D, kv_dim, 0);
+        enq_sgemm_nt(a->norm1, w_v, NULL, a->v, M_total, D, kv_dim, 0);
+        enq_rmsnorm_fwd(a->q_norm, a->q_invn, a->q, w_gqn, M_total * H,   hd);
+        enq_rmsnorm_fwd(a->k_norm, a->k_invn, a->k, w_gkn, M_total * KVH, hd);
+        enq_rope(a->q_norm, sl->seq_t, M_total, H,   hd,  1.0f);
+        enq_rope(a->k_norm, sl->seq_t, M_total, KVH, hd,  1.0f);
+
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  0, sizeof(ama10_cl_mem), &a->q_norm);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  1, sizeof(ama10_cl_mem), &a->k_norm);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  2, sizeof(ama10_cl_mem), &a->v);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  3, sizeof(ama10_cl_mem), &a->mix_out);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  4, sizeof(ama10_cl_mem), &a->lse);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  5, sizeof(ama10_cl_mem), &sl->seq_b);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  6, sizeof(ama10_cl_mem), &sl->seq_t);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  7, sizeof(ama10_cl_mem), &sl->m_off);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  8, sizeof(int), &H);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  9, sizeof(int), &KVH);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f, 10, sizeof(int), &hd);
+        g_ce.h.f_SetKernelArg(g_ce.k_gqa_f, 11, sizeof(float), &gqa_scale);
+        size_t lws_a = (size_t)hd, gws_a = (size_t)M_total * (size_t)H * (size_t)hd;
+        g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_gqa_f, 1, NULL, &gws_a, &lws_a, 0, NULL, NULL);
+    }
+
+    enq_sgemm_nt(a->mix_out, w_o, NULL, a->post_mix, M_total, D, D, 0);
+    enq_add_inplace(a->post_mix, x_in_src, md_i);
+
+    enq_rmsnorm_fwd(a->norm2, a->rstd2, a->post_mix, w_gn2, M_total, D);
+    enq_sgemm_nt(a->norm2, w_g, NULL, a->ff_gate, M_total, D, d_ff, 0);
+    enq_sgemm_nt(a->norm2, w_u, NULL, a->ff_up,   M_total, D, d_ff, 0);
+
+    if (cur_out) {
+        ama10_cl_mem w_d = ama10_ocl_get_weight_raw(ly->w_down, (size_t)D * (size_t)d_ff * sizeof(float));
+        enq_swiglu_fwd(g_ce.s_ff_act, a->ff_gate, a->ff_up, (int)MFF);
+        enq_sgemm_nt(g_ce.s_ff_act, w_d, NULL, cur_out, M_total, d_ff, D, 0);
+        enq_add_inplace(cur_out, a->post_mix, md_i);
+    }
+    return 0;
+}
+
 /* ---------------- Full VRAM-Resident Forward ---------------- */
 
 int ama10_ocl_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
@@ -818,18 +970,13 @@ int ama10_ocl_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
     cache->last_R = recurrent_steps;
 
     int D = core->D, H = core->n_heads, KVH = core->n_kv_heads, hd = core->head_dim, d_ff = core->d_ff;
-    int kv_dim = KVH * hd;
     size_t MD   = (size_t)M_total * (size_t)D;
     size_t MFF  = (size_t)M_total * (size_t)d_ff;
     size_t sz_MD = MD * sizeof(float);
     size_t sz_M  = (size_t)M_total * sizeof(float);
     size_t sz_FF = MFF * sizeof(float);
-    size_t sz_KV = (size_t)M_total * (size_t)kv_dim * sizeof(float);
-    size_t sz_MH = (size_t)M_total * (size_t)H * sizeof(float);
-    size_t sz_MKV= (size_t)M_total * (size_t)KVH * sizeof(float);
     size_t sz_idxB = (size_t)B * sizeof(int);
     size_t sz_idxM = (size_t)M_total * sizeof(int);
-    size_t sz_gdn_st = (size_t)(M_total + B) * (size_t)H * (size_t)hd * (size_t)hd * sizeof(float);
 
     GPUCoreSlot *sl = get_core_slot(cache, core->n_layers, recurrent_steps);
     if (!sl) { ama10_ocl_unlock_raw(); return -2; }
@@ -916,132 +1063,15 @@ int ama10_ocl_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
         enq_copy(cur_in, sl->inj_out_r[r], md_i);
 
         for (int l = 0; l < core->n_layers; ++l) {
-            const AMA10Layer *ly = &core->layers[l];
-            AMA10LayerCache *lc_cpu = &cache->layer_caches[r * core->n_layers + l];
-            GPULayerAct *a = &sl->acts[r * core->n_layers + l];
-            int is_gdn = (ly->type == AMA10_LAYER_GDN);
-            size_t sz_k = is_gdn ? sz_MD : sz_KV;
-            size_t sz_kn_inv = is_gdn ? sz_MH : sz_MKV;
-
-            if (ama10_ocl_ensure_buf_raw(&a->x_in,     &a->c_x_in,     sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->norm1,    &a->c_norm1,    sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->rstd1,    &a->c_rstd1,    sz_M)  != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->v,        &a->c_v,        sz_k)  != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->q_norm,   &a->c_q_norm,   sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->k_norm,   &a->c_k_norm,   sz_k)  != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->q_invn,   &a->c_q_invn,   sz_MH) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->k_invn,   &a->c_k_invn,   sz_kn_inv) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->mix_out,  &a->c_mix_out,  sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->post_mix, &a->c_post_mix, sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->norm2,    &a->c_norm2,    sz_MD) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->rstd2,    &a->c_rstd2,    sz_M)  != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->ff_gate,  &a->c_ff_gate,  sz_FF) != 0 ||
-                ama10_ocl_ensure_buf_raw(&a->ff_up,    &a->c_ff_up,    sz_FF) != 0) {
+            int idx = r * core->n_layers + l;
+            if (ama10_ocl_ensure_buf_raw(&sl->layer_xin[idx], &sl->c_layer_xin[idx], sz_MD) != 0) {
                 free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
             }
-            if (!is_gdn) {
-                if (ama10_ocl_ensure_buf_raw(&a->q, &a->c_q, sz_MD) != 0 ||
-                    ama10_ocl_ensure_buf_raw(&a->k, &a->c_k, sz_k)  != 0) {
-                    free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
-                }
+            enq_copy(sl->layer_xin[idx], cur_in, md_i);
+            if (run_gpu_layer_forward(&core->layers[l], sl, sl->layer_xin[idx], cur_out,
+                                      B, M_total, H, KVH, hd, D, d_ff, gqa_scale) != 0) {
+                free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
             }
-            if (is_gdn) {
-                if (ama10_ocl_ensure_buf_raw(&a->a_sig, &a->c_a_sig, sz_MH) != 0 ||
-                    ama10_ocl_ensure_buf_raw(&a->b_sig, &a->c_b_sig, sz_MH) != 0 ||
-                    ama10_ocl_ensure_buf_raw(&a->gdn_u, &a->c_gdn_u, sz_MD) != 0) {
-                    free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
-                }
-            } else {
-                if (ama10_ocl_ensure_buf_raw(&a->lse, &a->c_lse, sz_MH) != 0) {
-                    free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
-                }
-            }
-
-            ama10_cl_mem w_gn1 = ama10_ocl_get_weight_raw(ly->g_norm1, (size_t)D * sizeof(float));
-            ama10_cl_mem w_q   = ama10_ocl_get_weight_raw(ly->wq,      (size_t)D * (size_t)D * sizeof(float));
-            ama10_cl_mem w_k   = ama10_ocl_get_weight_raw(ly->wk,      (size_t)(is_gdn ? D : kv_dim) * (size_t)D * sizeof(float));
-            ama10_cl_mem w_v   = ama10_ocl_get_weight_raw(ly->wv,      (size_t)(is_gdn ? D : kv_dim) * (size_t)D * sizeof(float));
-            ama10_cl_mem w_o   = ama10_ocl_get_weight_raw(ly->wo,      (size_t)D * (size_t)D * sizeof(float));
-            ama10_cl_mem w_gn2 = ama10_ocl_get_weight_raw(ly->g_norm2, (size_t)D * sizeof(float));
-            ama10_cl_mem w_g   = ama10_ocl_get_weight_raw(ly->w_gate,  (size_t)d_ff * (size_t)D * sizeof(float));
-            ama10_cl_mem w_u   = ama10_ocl_get_weight_raw(ly->w_up,    (size_t)d_ff * (size_t)D * sizeof(float));
-            ama10_cl_mem w_d   = ama10_ocl_get_weight_raw(ly->w_down,  (size_t)D * (size_t)d_ff * sizeof(float));
-
-            enq_copy(a->x_in, cur_in, md_i);
-            enq_rmsnorm_fwd(a->norm1, a->rstd1, a->x_in, w_gn1, M_total, D);
-
-            if (is_gdn) {
-                ama10_cl_mem w_a = ama10_ocl_get_weight_raw(ly->wa, (size_t)H * (size_t)D * sizeof(float));
-                ama10_cl_mem b_a = ama10_ocl_get_weight_raw(ly->ba, (size_t)H * sizeof(float));
-                ama10_cl_mem w_b = ama10_ocl_get_weight_raw(ly->wb, (size_t)H * (size_t)D * sizeof(float));
-                ama10_cl_mem b_b = ama10_ocl_get_weight_raw(ly->bb, (size_t)H * sizeof(float));
-                ama10_cl_mem st_dev = ama10_ocl_get_gdn_states_raw(lc_cpu, sz_gdn_st);
-                if (!st_dev) { free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2; }
-
-                enq_sgemm_nt(a->norm1, w_q, NULL, g_ce.s_q_tmp, M_total, D, D, 0);
-                enq_sgemm_nt(a->norm1, w_k, NULL, g_ce.s_k_tmp, M_total, D, D, 0);
-                enq_sgemm_nt(a->norm1, w_v, NULL, a->v, M_total, D, D, 0);
-                enq_l2norm_fwd(a->q_norm, a->q_invn, g_ce.s_q_tmp, M_total * H, hd);
-                enq_l2norm_fwd(a->k_norm, a->k_invn, g_ce.s_k_tmp, M_total * H, hd);
-                enq_sgemm_nt(a->norm1, w_a, b_a, a->a_sig, M_total, D, H, 1);
-                enq_sgemm_nt(a->norm1, w_b, b_b, a->b_sig, M_total, D, H, 1);
-                enq_sigmoid(a->a_sig, M_total * H);
-                enq_sigmoid(a->b_sig, M_total * H);
-
-                size_t slm_bytes = (size_t)hd * (size_t)(hd + 1) * sizeof(float);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  0, sizeof(ama10_cl_mem), &a->q_norm);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  1, sizeof(ama10_cl_mem), &a->k_norm);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  2, sizeof(ama10_cl_mem), &a->v);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  3, sizeof(ama10_cl_mem), &a->a_sig);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  4, sizeof(ama10_cl_mem), &a->b_sig);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  5, sizeof(ama10_cl_mem), &a->gdn_u);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  6, sizeof(ama10_cl_mem), &a->mix_out);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  7, sizeof(ama10_cl_mem), &st_dev);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  8, sizeof(ama10_cl_mem), &sl->m_list);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  9, sizeof(ama10_cl_mem), &sl->m_off);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 10, slm_bytes, NULL);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 11, sizeof(int), &H);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 12, sizeof(int), &hd);
-                size_t lws_g = (size_t)hd, gws_g = (size_t)B * (size_t)H * (size_t)hd;
-                g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_gdn_fwd, 1, NULL, &gws_g, &lws_g, 0, NULL, NULL);
-                ama10_ocl_add_stats_raw(1, 6.0 * (double)M_total * (double)H * (double)hd * (double)hd);
-            } else {
-                ama10_cl_mem w_gqn = ama10_ocl_get_weight_raw(ly->gq_norm, (size_t)hd * sizeof(float));
-                ama10_cl_mem w_gkn = ama10_ocl_get_weight_raw(ly->gk_norm, (size_t)hd * sizeof(float));
-                enq_sgemm_nt(a->norm1, w_q, NULL, a->q, M_total, D, D, 0);
-                enq_sgemm_nt(a->norm1, w_k, NULL, a->k, M_total, D, kv_dim, 0);
-                enq_sgemm_nt(a->norm1, w_v, NULL, a->v, M_total, D, kv_dim, 0);
-                enq_rmsnorm_fwd(a->q_norm, a->q_invn, a->q, w_gqn, M_total * H,   hd);
-                enq_rmsnorm_fwd(a->k_norm, a->k_invn, a->k, w_gkn, M_total * KVH, hd);
-                enq_rope(a->q_norm, sl->seq_t, M_total, H,   hd,  1.0f);
-                enq_rope(a->k_norm, sl->seq_t, M_total, KVH, hd,  1.0f);
-
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  0, sizeof(ama10_cl_mem), &a->q_norm);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  1, sizeof(ama10_cl_mem), &a->k_norm);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  2, sizeof(ama10_cl_mem), &a->v);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  3, sizeof(ama10_cl_mem), &a->mix_out);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  4, sizeof(ama10_cl_mem), &a->lse);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  5, sizeof(ama10_cl_mem), &sl->seq_b);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  6, sizeof(ama10_cl_mem), &sl->seq_t);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  7, sizeof(ama10_cl_mem), &sl->m_off);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  8, sizeof(int), &H);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f,  9, sizeof(int), &KVH);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f, 10, sizeof(int), &hd);
-                g_ce.h.f_SetKernelArg(g_ce.k_gqa_f, 11, sizeof(float), &gqa_scale);
-                size_t lws_a = (size_t)hd, gws_a = (size_t)M_total * (size_t)H * (size_t)hd;
-                g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_gqa_f, 1, NULL, &gws_a, &lws_a, 0, NULL, NULL);
-            }
-
-            enq_sgemm_nt(a->mix_out, w_o, NULL, a->post_mix, M_total, D, D, 0);
-            enq_add_inplace(a->post_mix, a->x_in, md_i);
-
-            enq_rmsnorm_fwd(a->norm2, a->rstd2, a->post_mix, w_gn2, M_total, D);
-            enq_sgemm_nt(a->norm2, w_g, NULL, a->ff_gate, M_total, D, d_ff, 0);
-            enq_sgemm_nt(a->norm2, w_u, NULL, a->ff_up,   M_total, D, d_ff, 0);
-            enq_swiglu_fwd(g_ce.s_ff_act, a->ff_gate, a->ff_up, (int)MFF);
-            enq_sgemm_nt(g_ce.s_ff_act, w_d, NULL, cur_out, M_total, d_ff, D, 0);
-            enq_add_inplace(cur_out, a->post_mix, md_i);
-
             ama10_cl_mem tmp = cur_in; cur_in = cur_out; cur_out = tmp;
         }
         enq_copy(sl->h_r[r + 1], cur_in, md_i);
@@ -1092,7 +1122,6 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
     size_t sz_DF = (size_t)d_ff * (size_t)D * sizeof(float);
     size_t sz_HD = (size_t)H * (size_t)D * sizeof(float);
     size_t sz_KVD= (size_t)kv_dim * (size_t)D * sizeof(float);
-    size_t sz_gdn_st = (size_t)(M_total + B) * (size_t)H * (size_t)hd * (size_t)hd * sizeof(float);
     int n_wg_clef = (md_i + 255) / 256;
     size_t sz_dge = (size_t)n_wg_clef * 2 * sizeof(float);
 
@@ -1194,8 +1223,12 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
 
         for (int l = core->n_layers - 1; l >= 0; --l) {
             const AMA10Layer *ly = &core->layers[l];
-            const AMA10LayerCache *lc_cpu = &cache->layer_caches[r * core->n_layers + l];
-            const GPULayerAct *a = &sl->acts[r * core->n_layers + l];
+            ama10_cl_mem x_in_src = sl->layer_xin[r * core->n_layers + l];
+            if (run_gpu_layer_forward(ly, sl, x_in_src, NULL,
+                                      B, M_total, H, KVH, hd, D, d_ff, gqa_scale) != 0) {
+                free(h_dge); ama10_ocl_unlock_raw(); return -2;
+            }
+            const GPULayerAct *a = &g_ce.recomp;
             GPULayerGrad *gr = &sl->grads[l];
             int is_gdn = (ly->type == AMA10_LAYER_GDN);
 
@@ -1234,7 +1267,6 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
             if (is_gdn) {
                 ama10_cl_mem w_a = ama10_ocl_get_weight_raw(ly->wa, sz_HD);
                 ama10_cl_mem w_b = ama10_ocl_get_weight_raw(ly->wb, sz_HD);
-                ama10_cl_mem st_dev = ama10_ocl_get_gdn_states_raw(lc_cpu, sz_gdn_st);
                 size_t slm_bytes = (size_t)hd * (size_t)(hd + 1) * sizeof(float);
 
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  0, sizeof(ama10_cl_mem), &a->q_norm);
@@ -1244,7 +1276,7 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  4, sizeof(ama10_cl_mem), &a->b_sig);
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  5, sizeof(ama10_cl_mem), &a->gdn_u);
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  6, sizeof(ama10_cl_mem), &g_ce.s_dmix);
-                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  7, sizeof(ama10_cl_mem), &st_dev);
+                g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  7, sizeof(ama10_cl_mem), &g_ce.s_gdn_st);
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  8, sizeof(ama10_cl_mem), &g_ce.s_dqn);
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd,  9, sizeof(ama10_cl_mem), &g_ce.s_dkn);
                 g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_bwd, 10, sizeof(ama10_cl_mem), &g_ce.s_dv);
@@ -1329,7 +1361,7 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
                 enq_sgemm_tn(g_ce.s_dv, a->norm1, gr->dwv,  M_total, kv_dim, D);
             }
 
-            enq_rmsnorm_bwd(cur_dx, gr->dg_norm1, g_ce.s_dnorm1, a->x_in, w_gn1, a->rstd1, M_total, D, 1);
+            enq_rmsnorm_bwd(cur_dx, gr->dg_norm1, g_ce.s_dnorm1, x_in_src, w_gn1, a->rstd1, M_total, D, 1);
 
             ama10_cl_mem tmp = cur_dy; cur_dy = cur_dx; cur_dx = tmp;
         }

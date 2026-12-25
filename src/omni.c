@@ -330,16 +330,21 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     m->db_3d_in    = find_grad(&m->params, m->b_3d_in);
 
     /* Hierarchical Byte-Concept-Byte U-Net:
-       1L Byte-GDN Encoder (T) -> PS-DC+CSC -> Deep 1:1 GDN:GQA Core (M) -> 1L Byte-GDN Decoder (T) */
-    AMA10Config bcfg = *cfg;
-    bcfg.n_core_layers   = 1; /* layer 0 -> AMA10_LAYER_GDN */
-    bcfg.recurrent_steps = 1;
-    bcfg.use_psdc        = 0;
+       1L Byte-GDN Encoder (T) -> PS-DC+CSC -> Deep 1:1 GDN:GQA Core (M)
+       -> K-Layer Byte Decoder (1L=GDN, 2L=GDN+FlashAttn-2 Byte-GQA+RoPE!) */
+    AMA10Config bcfg_enc = *cfg;
+    bcfg_enc.n_core_layers   = 1; /* layer 0 -> AMA10_LAYER_GDN */
+    bcfg_enc.recurrent_steps = 1;
+    bcfg_enc.use_psdc        = 0;
 
-    ama10_core_init(&m->byte_enc, &bcfg, &m->params, &m->rng);
+    AMA10Config bcfg_dec = bcfg_enc;
+    bcfg_dec.n_core_layers = (cfg->n_byte_dec_layers >= 1) ? cfg->n_byte_dec_layers : 1;
+    m->cfg.n_byte_dec_layers = bcfg_dec.n_core_layers;
+
+    ama10_core_init(&m->byte_enc, &bcfg_enc, &m->params, &m->rng);
     ama10_chunker_init(&m->chunker, cfg, &m->params, &m->rng);
     ama10_core_init(&m->core, cfg, &m->params, &m->rng);
-    ama10_core_init(&m->byte_dec, &bcfg, &m->params, &m->rng);
+    ama10_core_init(&m->byte_dec, &bcfg_dec, &m->params, &m->rng);
 
     m->w_lm    = ama10_param_register(&m->params, V, D, 1, "omni.w_lm",   &m->rng, std_d, 0);
     m->w_mtp2  = ama10_param_register(&m->params, V, D, 1, "omni.w_mtp2", &m->rng, std_d, 0);
@@ -439,6 +444,13 @@ static void rebind_core_weights(AMA10Core *wc, const AMA10ParamList *mp, const A
     }
 }
 
+static int is_batched_worker_param(const char *name) {
+    if (!name) return 1;
+    if (strncmp(name, "core.", 5) == 0 || strncmp(name, "layer.", 6) == 0) return 0;
+    if (strcmp(name, "omni.w_lm") == 0 || strcmp(name, "omni.w_mtp2") == 0 || strcmp(name, "omni.w_mtp3") == 0) return 0;
+    return 1;
+}
+
 void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
     ama10_model_init(worker, &master->cfg);
     /* Rebind every weight pointer to master's live weights (zero weight copy, shared read-only) */
@@ -505,6 +517,31 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
     worker->geo3d_flow.b1     = rebind_data(&master->params, &worker->params, worker->geo3d_flow.b1);
     worker->geo3d_flow.w2     = rebind_data(&master->params, &worker->params, worker->geo3d_flow.w2);
     worker->geo3d_flow.b2     = rebind_data(&master->params, &worker->params, worker->geo3d_flow.b2);
+
+    /* All weight pointers now alias master read-only: free dead duplicate weight buffers */
+    for (size_t i = 0; i < worker->params.count; ++i) {
+        free(worker->params.items[i].data);
+        worker->params.items[i].data = NULL;
+    }
+}
+
+void ama10_worker_trim_batched_gpu(AMA10Model *worker) {
+    ama10_core_cache_free(&worker->byte_enc_cache);
+    ama10_core_cache_free(&worker->core_cache);
+    ama10_core_cache_free(&worker->byte_dec_cache);
+    ama10_chunk_cache_free(&worker->chunk_cache);
+    free(worker->x_in_buf);   worker->x_in_buf   = NULL;
+    free(worker->x_benc_buf); worker->x_benc_buf = NULL;
+    free(worker->z_core_out); worker->z_core_out = NULL;
+    free(worker->u_dec_buf);  worker->u_dec_buf  = NULL;
+    free(worker->o_out_buf);  worker->o_out_buf  = NULL;
+    free(worker->logits_buf); worker->logits_buf = NULL;
+    for (size_t i = 0; i < worker->params.count; ++i) {
+        if (!is_batched_worker_param(worker->params.items[i].name)) {
+            free(worker->params.items[i].grad);
+            worker->params.items[i].grad = NULL;
+        }
+    }
 }
 
 void ama10_worker_free(AMA10Model *worker) {
@@ -547,6 +584,151 @@ void ama10_model_free(AMA10Model *m) {
     memset(m, 0, sizeof(*m));
 }
 
+static void copy_layer_weights(AMA10Layer *dst, const AMA10Layer *src) {
+    int D = dst->D, H = dst->n_heads, hd = dst->head_dim, d_ff = dst->d_ff;
+    int kv_dim = (dst->type == AMA10_LAYER_GQA) ? (dst->n_kv_heads * hd) : D;
+    memcpy(dst->g_norm1, src->g_norm1, (size_t)D * sizeof(float));
+    memcpy(dst->wq,      src->wq,      (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->wk,      src->wk,      (size_t)kv_dim * (size_t)D * sizeof(float));
+    memcpy(dst->wv,      src->wv,      (size_t)kv_dim * (size_t)D * sizeof(float));
+    memcpy(dst->wo,      src->wo,      (size_t)D * (size_t)D * sizeof(float));
+    if (dst->type == AMA10_LAYER_GDN) {
+        memcpy(dst->wa, src->wa, (size_t)H * (size_t)D * sizeof(float));
+        memcpy(dst->ba, src->ba, (size_t)H * sizeof(float));
+        memcpy(dst->wb, src->wb, (size_t)H * (size_t)D * sizeof(float));
+        memcpy(dst->bb, src->bb, (size_t)H * sizeof(float));
+    } else {
+        memcpy(dst->gq_norm, src->gq_norm, (size_t)hd * sizeof(float));
+        memcpy(dst->gk_norm, src->gk_norm, (size_t)hd * sizeof(float));
+    }
+    memcpy(dst->g_norm2, src->g_norm2, (size_t)D * sizeof(float));
+    memcpy(dst->w_gate,  src->w_gate,  (size_t)d_ff * (size_t)D * sizeof(float));
+    memcpy(dst->w_up,    src->w_up,    (size_t)d_ff * (size_t)D * sizeof(float));
+    memcpy(dst->w_down,  src->w_down,  (size_t)D * (size_t)d_ff * sizeof(float));
+}
+
+static void zero_layer_residual_outs(AMA10Layer *ly) {
+    /* Exact Identity Initialization: post_mix = x + 0 = x, out = post_mix + 0 = x! */
+    ama10_zero_f32(ly->wo,     (size_t)ly->D * (size_t)ly->D);
+    ama10_zero_f32(ly->w_down, (size_t)ly->D * (size_t)ly->d_ff);
+}
+
+static void copy_core_norms(AMA10Core *dst, const AMA10Core *src) {
+    memcpy(dst->g_prelude, src->g_prelude, (size_t)dst->D * sizeof(float));
+    memcpy(dst->g_inj,     src->g_inj,     (size_t)dst->D * sizeof(float));
+    dst->gamma_inj[0] = src->gamma_inj[0];
+    if (dst->use_psdc && dst->eta_fb && src->use_psdc && src->eta_fb) {
+        dst->eta_fb[0] = src->eta_fb[0];
+    }
+    memcpy(dst->g_coda, src->g_coda, (size_t)dst->D * sizeof(float));
+}
+
+static void copy_flow_head(AMA10FlowHead *dst, const AMA10FlowHead *src) {
+    int P = dst->in_dim, D = dst->cond_dim, H = dst->hidden_dim;
+    memcpy(dst->w_mu,    src->w_mu,    (size_t)P * (size_t)D * sizeof(float));
+    memcpy(dst->w_skip,  src->w_skip,  (size_t)P * (size_t)P * sizeof(float));
+    memcpy(dst->w_skip2, src->w_skip2, (size_t)P * (size_t)P * sizeof(float));
+    memcpy(dst->b_mu,    src->b_mu,    (size_t)P * sizeof(float));
+    memcpy(dst->w1,      src->w1,      (size_t)H * (size_t)(P + D) * sizeof(float));
+    memcpy(dst->b1,      src->b1,      (size_t)H * sizeof(float));
+    memcpy(dst->w2,      src->w2,      (size_t)P * (size_t)H * sizeof(float));
+    memcpy(dst->b2,      src->b2,      (size_t)P * sizeof(float));
+}
+
+int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
+                             int new_core_layers, int new_byte_dec_layers) {
+    if (new_core_layers < src->cfg.n_core_layers) return -1;
+    int old_bdec = (src->cfg.n_byte_dec_layers >= 1) ? src->cfg.n_byte_dec_layers : 1;
+    if (new_byte_dec_layers < old_bdec) new_byte_dec_layers = old_bdec;
+
+    AMA10Config cfg = src->cfg;
+    cfg.n_core_layers     = new_core_layers;
+    cfg.n_byte_dec_layers = new_byte_dec_layers;
+    cfg.seed              = src->cfg.seed ^ 0xA1A10ULL;
+    ama10_model_init(dst, &cfg);
+
+    int D = cfg.d_model, V = cfg.vocab_size;
+    int Pv = cfg.vision_patch_dim, Pa = cfg.audio_frame_dim, P3d = cfg.geo3d_patch_dim;
+
+    /* 1. Copy all embeddings, modality projections, chunker, and output/flow heads bit-exact */
+    memcpy(dst->embed_byte, src->embed_byte, (size_t)V * (size_t)D * sizeof(float));
+    if (dst->embed_ng2 && src->embed_ng2) {
+        memcpy(dst->embed_ng2, src->embed_ng2, (size_t)cfg.ngram2_buckets * (size_t)D * sizeof(float));
+    }
+    if (dst->embed_ng3 && src->embed_ng3) {
+        memcpy(dst->embed_ng3, src->embed_ng3, (size_t)cfg.ngram3_buckets * (size_t)D * sizeof(float));
+    }
+    memcpy(dst->embed_mod,  src->embed_mod,  (size_t)AMA10_NUM_MODS * (size_t)D * sizeof(float));
+    memcpy(dst->embed_role, src->embed_role, (size_t)4 * (size_t)D * sizeof(float));
+    memcpy(dst->w_vis_in,   src->w_vis_in,   (size_t)D * (size_t)Pv * sizeof(float));
+    memcpy(dst->b_vis_in,   src->b_vis_in,   (size_t)D * sizeof(float));
+    memcpy(dst->w_aud_in,   src->w_aud_in,   (size_t)D * (size_t)Pa * sizeof(float));
+    memcpy(dst->b_aud_in,   src->b_aud_in,   (size_t)D * sizeof(float));
+    memcpy(dst->w_3d_in,    src->w_3d_in,    (size_t)D * (size_t)P3d * sizeof(float));
+    memcpy(dst->b_3d_in,    src->b_3d_in,    (size_t)D * sizeof(float));
+
+    memcpy(dst->w_lm,   src->w_lm,   (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_mtp2, src->w_mtp2, (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_mtp3, src->w_mtp3, (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_jepa, src->w_jepa, (size_t)D * (size_t)D * sizeof(float));
+    copy_flow_head(&dst->vis_flow,   &src->vis_flow);
+    copy_flow_head(&dst->aud_flow,   &src->aud_flow);
+    copy_flow_head(&dst->geo3d_flow, &src->geo3d_flow);
+
+    /* 2. Copy PS-DC+CSC chunker bit-exact */
+    memcpy(dst->chunker.w_lconv, src->chunker.w_lconv, (size_t)D * 6 * sizeof(float));
+    memcpy(dst->chunker.b_lconv, src->chunker.b_lconv, (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_q,     src->chunker.w_q,     (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_k,     src->chunker.w_k,     (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_dec,   src->chunker.w_dec,   (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.g_fuse,  src->chunker.g_fuse,  (size_t)D * sizeof(float));
+    if (dst->chunker.use_psdc && src->chunker.use_psdc) {
+        memcpy(dst->chunker.w_pred,   src->chunker.w_pred,   (size_t)D * 2 * sizeof(float));
+        memcpy(dst->chunker.b_pred,   src->chunker.b_pred,   (size_t)D * sizeof(float));
+        dst->chunker.gamma_s[0]    = src->chunker.gamma_s[0];
+        dst->chunker.gamma_c[0]    = src->chunker.gamma_c[0];
+        memcpy(dst->chunker.beta_mod, src->chunker.beta_mod, (size_t)AMA10_NUM_MODS * sizeof(float));
+        memcpy(dst->chunker.w_sgate,  src->chunker.w_sgate,  (size_t)D * sizeof(float));
+        memcpy(dst->chunker.b_sgate,  src->chunker.b_sgate,  (size_t)D * sizeof(float));
+        dst->chunker.alpha_pool[0] = src->chunker.alpha_pool[0];
+    }
+
+    /* 3. Copy byte_enc bit-exact */
+    copy_core_norms(&dst->byte_enc, &src->byte_enc);
+    for (int l = 0; l < src->byte_enc.n_layers; ++l) {
+        copy_layer_weights(&dst->byte_enc.layers[l], &src->byte_enc.layers[l]);
+    }
+
+    /* 4. Interleaved Pair Identity Upcycling for Concept Core (preserves exact 1:1 GDN:GQA parity!) */
+    copy_core_norms(&dst->core, &src->core);
+    int old_L = src->core.n_layers;
+    if (new_core_layers == 2 * old_L && (old_L % 2) == 0) {
+        for (int p = 0; p < old_L / 2; ++p) {
+            copy_layer_weights(&dst->core.layers[4 * p + 0], &src->core.layers[2 * p + 0]);
+            copy_layer_weights(&dst->core.layers[4 * p + 1], &src->core.layers[2 * p + 1]);
+            zero_layer_residual_outs(&dst->core.layers[4 * p + 2]);
+            zero_layer_residual_outs(&dst->core.layers[4 * p + 3]);
+        }
+    } else {
+        for (int l = 0; l < old_L; ++l) {
+            copy_layer_weights(&dst->core.layers[l], &src->core.layers[l]);
+        }
+        for (int l = old_L; l < new_core_layers; ++l) {
+            zero_layer_residual_outs(&dst->core.layers[l]);
+        }
+    }
+
+    /* 5. Byte-Decoder Expansion (e.g., 1L Byte-GDN -> 2L Byte-GDN + Byte-FlashGQA+RoPE!) */
+    copy_core_norms(&dst->byte_dec, &src->byte_dec);
+    for (int l = 0; l < src->byte_dec.n_layers; ++l) {
+        copy_layer_weights(&dst->byte_dec.layers[l], &src->byte_dec.layers[l]);
+    }
+    for (int l = src->byte_dec.n_layers; l < dst->byte_dec.n_layers; ++l) {
+        zero_layer_residual_outs(&dst->byte_dec.layers[l]);
+    }
+    return 0;
+}
+
 void ama10_model_print_summary(const AMA10Model *m) {
     size_t mat2d = 0, other = 0;
     for (size_t i = 0; i < m->params.count; ++i) {
@@ -561,8 +743,9 @@ void ama10_model_print_summary(const AMA10Model *m) {
     printf("============================================================\n");
     printf("  d_model=%d | heads=%d (kv=%d, hd=%d) | d_ff=%d\n",
            m->cfg.d_model, m->cfg.n_heads, m->cfg.n_kv_heads, m->cfg.head_dim, m->cfg.d_ff);
-    printf("  Core stack: %d layers (1:1 Gated DeltaNet : GQA+RoPE) x R=%d loops\n",
-           m->cfg.n_core_layers, m->cfg.recurrent_steps);
+    printf("  Core stack: %d layers (1:1 Gated DeltaNet : GQA+RoPE) x R=%d loops | Byte-Dec=%dL\n",
+           m->cfg.n_core_layers, m->cfg.recurrent_steps,
+           m->cfg.n_byte_dec_layers >= 1 ? m->cfg.n_byte_dec_layers : 1);
     printf("  Omni streams: UTF-8(vocab=%d) | Vision(%d) | Audio(%d) | 3D-XYZRGB(%d)\n",
            m->cfg.vocab_size, m->cfg.vision_patch_dim, m->cfg.audio_frame_dim, m->cfg.geo3d_patch_dim);
     printf("  Dynamic Chunking (%s) target ratio: %.2f | QAT b1.58=%d | QuEST FWHT=%d\n",
@@ -997,13 +1180,6 @@ void ama10_batch_workspace_free(AMA10BatchWorkspace *ws) {
     free(ws->o_out_cat);
     free(ws->logits_cat);
     memset(ws, 0, sizeof(*ws));
-}
-
-static int is_batched_worker_param(const char *name) {
-    if (!name) return 1;
-    if (strncmp(name, "core.", 5) == 0 || strncmp(name, "layer.", 6) == 0) return 0;
-    if (strcmp(name, "omni.w_lm") == 0 || strcmp(name, "omni.w_mtp2") == 0 || strcmp(name, "omni.w_mtp3") == 0) return 0;
-    return 1;
 }
 
 AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
@@ -1974,13 +2150,25 @@ int ama10_generate_3d_ply(AMA10Model *m, const char *prompt_utf8,
 
 /* ---------------- Binary Checkpointing & 2-Bit Ternary Edge Export ---------------- */
 
-static const char AMA10_MAGIC[8]  = { 'A','M','A','1','0','F','P','1' };
-static const char AMA10Q_MAGIC[8] = { 'A','M','A','1','0','Q','2','B' };
+static const char AMA10_MAGIC_V1[8] = { 'A','M','A','1','0','F','P','1' };
+static const char AMA10_MAGIC_V2[8] = { 'A','M','A','1','0','F','P','2' };
+static const char AMA10Q_MAGIC[8]   = { 'A','M','A','1','0','Q','2','B' };
+
+typedef struct {
+    int d_model, n_heads, n_kv_heads, head_dim, d_ff;
+    int n_core_layers, recurrent_steps, vocab_size;
+    int vision_patch_dim, audio_frame_dim, geo3d_patch_dim;
+    int flow_hidden_dim, flow_steps, max_seq_len;
+    float target_chunk_ratio, ratio_loss_weight, jepa_loss_weight, mtp_loss_weight;
+    int use_qat_ternary, use_hadamard_quest, use_psdc;
+    int ngram2_buckets, ngram3_buckets;
+    uint64_t seed;
+} AMA10ConfigV1;
 
 int ama10_save_checkpoint(const AMA10Model *m, const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
-    fwrite(AMA10_MAGIC, 1, 8, fp);
+    fwrite(AMA10_MAGIC_V2, 1, 8, fp);
     fwrite(&m->cfg, sizeof(AMA10Config), 1, fp);
     uint64_t total = (uint64_t)m->params.total_numel;
     fwrite(&total, sizeof(uint64_t), 1, fp);
@@ -1995,15 +2183,24 @@ int ama10_load_checkpoint(AMA10Model *m, const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
     char magic[8];
-    if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, AMA10_MAGIC, 8) != 0) {
+    if (fread(magic, 1, 8, fp) != 8) {
         fclose(fp);
         return -2;
     }
     AMA10Config cfg;
-    if (fread(&cfg, sizeof(AMA10Config), 1, fp) != 1) {
+    memset(&cfg, 0, sizeof(cfg));
+    if (memcmp(magic, AMA10_MAGIC_V2, 8) == 0) {
+        if (fread(&cfg, sizeof(AMA10Config), 1, fp) != 1) { fclose(fp); return -3; }
+    } else if (memcmp(magic, AMA10_MAGIC_V1, 8) == 0) {
+        AMA10ConfigV1 v1;
+        if (fread(&v1, sizeof(AMA10ConfigV1), 1, fp) != 1) { fclose(fp); return -3; }
+        memcpy(&cfg, &v1, sizeof(AMA10ConfigV1));
+        cfg.n_byte_dec_layers = 1;
+    } else {
         fclose(fp);
-        return -3;
+        return -2;
     }
+    if (cfg.n_byte_dec_layers < 1) cfg.n_byte_dec_layers = 1;
     uint64_t total = 0;
     if (fread(&total, sizeof(uint64_t), 1, fp) != 1) {
         fclose(fp);

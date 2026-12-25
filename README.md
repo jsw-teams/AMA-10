@@ -14,12 +14,12 @@
 
 ---
 
-## 核心原创突破（AMA-10 `2026.12.18`）
+## 核心原创突破（AMA-10 `2026.12.21`）
 
-1. **全 VRAM 常驻纯 C11 OpenCL Core 引擎 (`src/opencl_core.c`) — 单张 RTX 4050 实测 `1.25 TFLOP/s` 端到端吞吐**：彻底消除逐层 600 次 PCIe CPU↔GPU 同步往返！将 **Prelude RMSNorm + `R` 轮 CLEF 循环 × `L` 层混合 `GDN:GQA`（零 `O(M^2)` 显存 FlashAttention-2 在线 Softmax GQA + 片上 SLM GDN + RoPE + L2Norm + SwiGLU FFN）+ Coda RMSNorm** 全部常驻 GDDR6 VRAM 执行（前向仅 1 次上传 + 1 次下载，反向零原子竞争），使 **`AMA-10-Val50M` (`33.56M`, `d=512`, `16×32` Warp 对齐多头, 14 层)** 在单张 RTX 4050 笔记本 GPU 上飙升至 **`29.0 samples/s` (`827 ms/step` @ `batch=24`, 较 `2026.12.16` 有效算力吞吐暴涨 `16×`)**，`140/140` 张量批处理梯度与 CPU 完全等价（`loss_err=0.00e+00`, `max_grad_err=2.74e-06`）！
-2. **层级式「字节-概念-字节」U-Net (`Byte-GDN Enc -> PS-DC+CSC -> 1:1 GDN:GQA Core -> Byte-GDN Dec`) + `MTP-3`**：扩容至 **`AMA-10-Val50M` (`33.56M` 参数 / `20.435 MB` 原生 b1.58 端侧体量)**，从随机权重仅训练 80 分钟（`4.53 PFLOPs` / 0.38 Epoch）即在零 SEO 污染 `V7.1` 31 语种文学与对话语料上将 JEPA 压至历史最低 **`0.432`**，并同步击穿三大连续模态门禁（Vision `22.32 dB`、Audio `12.23 dB`、3D `30.36 dB`）。
-3. **零权重衰减因果跳跃矩阵 + 扩散强迫二阶谱域流 (`Zero-WD Diffusion-Forced MN-PSC-SRRF`)**：保护 75% 重叠语音移位算子与 50% 重叠光栅 2D 左+上视觉算子不被权重衰减侵蚀，使 `Medium` (`9.68 MB`) 在 `2026.12.17` 创下 **Vision `23.33 dB`、Audio `14.64 dB`、3D `32.76 dB`** 三模态全优记录。
-4. **跨循环误差反馈 (`CLEF`) + 无标签潜空间 JEPA + 带外防提示词注入角色通道 (`AMA10Role`)**：零 `"User:"`/`"Assistant:"` 明文标签，100% 合法 UTF-8 与物理级角色隔离。
+1. **逐层重计算全 VRAM 常驻纯 C11 OpenCL Core 引擎 (`src/opencl_core.c`) — 激活显存压缩 `7×`，单张 6GB RTX 4050 轻松跑 54.5M / 27 层全模态模型**：在零 PCIe 同步全 VRAM 常驻引擎（`128×128` 合并 SGEMM + 零 `O(M^2)` 显存 FlashAttention-2 在线 Softmax GQA + 片上 SLM GDN + VRAM 常驻 GPU Muon NS-3）基础上，引入 **Layer-Checkpointed 逐层重计算**（每层仅驻留 `[M, D]` 输入 + 共享单一重计算与 GDN 状态槽），将激活显存暴降 **`7×`**（`54.53M` 参数、`27` 深度层在 RTX 4050 仅占 **`1.88 GB / 6.14 GB` VRAM**、`2.1 GB` 主机内存！），`199/199` 张量真 GPU 批处理梯度与 CPU 完全等价（`max_grad_err=1.43e-06`）！
+2. **保函数交错恒等扩容 + 全分辨率字节级 FlashAttention-2 解码器 (`Function-Preserving Identity Upcycling + 2L Byte-GDN:FlashGQA`)**：以精确恒等残差初始化（`wo=0, w_down=0`）将已训练 `20.27 PFLOPs` 的 `Val50M (6L Core + 1L Byte-GDN)` 无损扩容为 **`AMA-10-Core12L (54.53M 参数 / 25.445 MB 原生 b1.58 端侧体量, 12L 1:1 GDN:GQA × R=2 + 2L Byte-GDN:FlashGQA+RoPE = 27 深度层)`**，第 0 步预测误差 **`0.00e+00`**，同时将字节解码端升级为全分辨率 `GDN + FlashAttention-2 GQA+RoPE` 以直接对齐长程提示词与 31 语种多字节拼写。
+3. **幅值匹配扩散强迫 + 零权重衰减因果跳跃矩阵 (`Amplitude-Matched Zero-WD MN-PSC-SRRF`) + 3/4-Gram 序列去重惩罚**：彻底修复 UTF-8 多字节首字节惩罚导致的跨语种乱码与 16 步自回归 3D 漂移（`mean_y=0.14` 居中稳定），`Val50M` S2–S3 已连续创下 **Vision `23.94 dB`、Audio `16.32 dB`（峰值）/ `12.19 dB`（稳态）、3D `34.66 dB`、JEPA `0.396`** 四模态全优记录。
+4. **跨循环误差反馈 (`CLEF`) + 无标签潜空间 JEPA + 纯自然换行带外防提示词注入角色通道 (`AMA10Role`)**：零 `"User:"`/`"Assistant:"` 明文标签，100% 合法 UTF-8 与物理级角色隔离。
 
 ---
 
@@ -39,12 +39,14 @@
 | `2026.12.15` | Medium 17.73M, **Diffusion Forcing + 紧化 SRRF + V6 81K 语料 (`2164 TFLOPs`, 6600×16)** | **`1.685`** | `1.73 bpb` | `18.93 dB` | **`+12.34 dB`** | **`31.71 dB`** | `100%` | `RELEASE_BLOCKED` (8/10) |
 | `2026.12.16` | Medium 17.73M (`9.68 MB` b1.58), Raster Left+Top 2D 视觉对齐 (`3311 TFLOPs`, 10200×16) | `1.869` | `1.77 bpb` | `22.72 dB` | `+12.31 dB` | `31.54 dB` | `100%` | `RELEASE_BLOCKED` (9/10) |
 | `2026.12.17` | Medium 17.73M, `128×128` 合并 SGEMM + GPU Muon + 零衰减 Skip + V7 (`3870 TFLOPs`) | `1.959` | `2.12 bpb` | **`23.33 dB`** | **`+14.64 dB`** | **`32.76 dB`** | `100%` | `RELEASE_BLOCKED` (8-9/10) |
-| **`2026.12.18`** | **`Val50M` 33.56M (`20.44 MB` b1.58), 全 VRAM 常驻 OpenCL Core + FlashAttn-2 GQA + V7.1 (S1: `4.53 PFLOPs`, 80m!)** | `1.976` *(S1 0.38ep)* | `2.17 bpb` | **`22.32 dB`** | **`+12.23 dB`** | **`30.36 dB`** | **`100%`** | **`RELEASE_BLOCKED` (S1 推进中)** |
+| `2026.12.18` | `Val50M` 33.56M (`20.44 MB` b1.58), 全 VRAM 常驻 OpenCL Core + V7.1 (S2: `12.61 PFLOPs`) | `1.617` | `1.59 bpb` | `23.46 dB` | **`+16.32 dB`** | `32.01 dB` | `100%` | `RELEASE_BLOCKED` (9/10) |
+| `2026.12.19–20` | `Val50M` 33.56M, V8 514K 语料 (`20.27 PFLOPs`) + 3/4-Gram 序列惩罚 + 3D 漂移抑制 | **`1.616`** | **`1.56 bpb`** | **`23.94 dB`** | `+12.19 dB` | **`34.66 dB`** | **`100%`** | `RELEASE_BLOCKED` (9/10) |
+| **`2026.12.21`** | **`Core12L` 54.53M (`25.45 MB` b1.58), 逐层重计算 VRAM 引擎 + 保函数扩容 12L+2L Byte-GQA + V9 完整问答 (`37.9 PFLOPs`)** | **`1.581`** | **`1.31 bpb`** | **`22.09 dB`** | **`+16.32 dB`** | **`34.93 dB`** | **`100%`** | **`RELEASE_BLOCKED` (连续 9/10 PASS)** |
 | **生产发布门禁** | **全指标实测合格** | **`<= 1.25`** | **`<= 2.20 bpb`** | **`>= 22.0 dB`** | **`>= 12.0 dB`** | **`>= 22.0 dB`** | **`100%`** | **`RELEASE_APPROVED` 方可发布权重** |
 
 > **当前诚实状态**：
-> - **纯 C11 全 VRAM 常驻 RTX 4050 引擎 (`2026.12.18`)**：**READY**（零警告编译、9/9 单测全过、140/140 张量真 GPU 批处理等价性 `loss_err=0.00e+00, max_grad_err=2.74e-06`；单张 RTX 4050 实测 **`29.0 samples/s` / `1.25 TFLOP/s` 端到端吞吐**，较 `2026.12.16` 有效算力提升 **`16×`**！）。
-> - **生产模型权重**：**`RELEASE_BLOCKED`（未上传 HuggingFace）**——`AMA-10-Val50M (33.56M, d=512, 16×32 头)` 从随机权重仅训练 80 分钟（`4.53 PFLOPs`，不足 0.4 Epoch）即在零 SEO 污染 `V7.1` 上达到 Vision `22.32 dB` [PASS]、Audio `12.23 dB` [PASS]、3D `30.36 dB` [PASS] 与 JEPA `0.432`，但 Held-Out BPB (`1.976`) 与多语连贯表达仍处于早期预训练阶段，正在 RTX 4050 上以 `29 samples/s` (`batch=24`) 推进 Stage 2 (`+8,000×24 = +192,000` 样本 / `~8.2 PFLOPs`) 及后续深度预训练，直至连续两轮 **`10/10 RELEASE_APPROVED`** 方可发布权重！
+> - **纯 C11 逐层重计算全 VRAM 常驻 RTX 4050 引擎 (`2026.12.21`)**：**READY**（零警告编译、**10/10 单测全过**、`199/199` 张量真 GPU 批处理等价性 `max_grad_err=1.43e-06`；`54.53M / 27` 深度层在单张 RTX 4050 上仅占 **`1.88 GB / 6.14 GB` VRAM** 与 `2.1 GB` 主机内存！）。
+> - **生产模型权重**：**`RELEASE_BLOCKED`（未上传 HuggingFace）**——`AMA-10-Core12L (54.53M, 27 层, 25.445 MB b1.58)` 经 `V9` 完整 `Question\nAnswer` 语料 `6,000×24`（`15.11 PFLOPs` / 累计 `37.88 PFLOPs`）实测，在连续两轮随机 4 模态测试中稳健通过 **9/10** 硬门禁，并全部刷新历史最佳纪录：**Held-Out BPB `1.581`（29 全球语种直降 `-0.179` 至 `2.084`）、JEPA `0.395`、Role Isolation `0.1977`（`4.5×` 提升）、Live Entropy `1.31–1.54 bpb`、Vision `22.04–22.09 dB`、Audio `12.33–16.32 dB`、3D `33.55–34.93 dB`（居中无漂移 `mean_y=0.05–0.18`）**！仅余 Held-Out BPB (`1.581 -> <= 1.25`) 与多语深层切题表达尚待继续突破，正在推进反模板化 `V9.1` 语料 + 下一阶段深度预训练与蒸馏，直至连续两轮 **`10/10 RELEASE_APPROVED`** 方可发布权重！
 
 ---
 

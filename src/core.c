@@ -194,17 +194,12 @@ void ama10_core_free(AMA10Core *core) {
     core->layers = NULL;
 }
 
-void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core,
-                                    int max_B, int max_single_M, int max_R) {
-    memset(cache, 0, sizeof(*cache));
-    if (max_B < 1) max_B = 1;
-    int max_M = max_B * max_single_M;
-    cache->max_M = max_M;
-    cache->max_single_M = max_single_M;
-    cache->max_B = max_B;
-    cache->max_R = max_R;
-    cache->n_layers = core->n_layers;
-    cache->D = core->D;
+static void core_cache_alloc_cpu_bufs(AMA10CoreCache *cache, const AMA10Core *core) {
+    if (cache->x_prelude) return;
+    int max_M        = cache->max_M;
+    int max_single_M = cache->max_single_M;
+    int max_B        = cache->max_B;
+    int max_R        = cache->max_R;
 
     size_t MD = (size_t)max_M * (size_t)core->D;
     cache->x_prelude    = ama10_alloc_f32(MD);
@@ -214,9 +209,6 @@ void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core
     cache->inj_rstd     = ama10_alloc_f32((size_t)max_R * (size_t)max_M);
     cache->inj_out      = ama10_alloc_f32((size_t)max_R * MD);
     cache->coda_rstd    = ama10_alloc_f32((size_t)max_M);
-
-    int total_lc = max_R * core->n_layers;
-    cache->layer_caches = (AMA10LayerCache *)calloc((size_t)total_lc, sizeof(AMA10LayerCache));
 
     for (int r = 0; r < max_R; ++r) {
         for (int l = 0; l < core->n_layers; ++l) {
@@ -253,6 +245,34 @@ void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core
             lc->ff_up    = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
             lc->ff_act   = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
         }
+    }
+}
+
+void ama10_core_cache_alloc_batched(AMA10CoreCache *cache, const AMA10Core *core,
+                                    int max_B, int max_single_M, int max_R) {
+    memset(cache, 0, sizeof(*cache));
+    if (max_B < 1) max_B = 1;
+    int max_M = max_B * max_single_M;
+    cache->max_M = max_M;
+    cache->max_single_M = max_single_M;
+    cache->max_B = max_B;
+    cache->max_R = max_R;
+    cache->n_layers = core->n_layers;
+    cache->D = core->D;
+
+    int total_lc = max_R * core->n_layers;
+    cache->layer_caches = (AMA10LayerCache *)calloc((size_t)total_lc, sizeof(AMA10LayerCache));
+
+    /* When Full VRAM-Resident OpenCL Core is active, skip allocating multi-GB unused CPU caches;
+       if execution ever falls back to CPU (e.g., QAT), core_cache_alloc_cpu_bufs allocates lazily. */
+    int any_qat = 0;
+    for (int l = 0; l < core->n_layers; ++l) {
+        if (core->layers[l].use_qat || core->layers[l].use_hadamard) { any_qat = 1; break; }
+    }
+    int gpu_lean = (ama10_ocl_is_enabled() && max_B > 1 && !any_qat &&
+                    core->head_dim > 0 && core->head_dim <= 64 && max_R <= 7);
+    if (!gpu_lean) {
+        core_cache_alloc_cpu_bufs(cache, core);
     }
 }
 
@@ -670,6 +690,7 @@ static void layer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
 void ama10_core_forward(const AMA10Core *core, AMA10CoreCache *cache,
                         const float *z_in, float *z_out,
                         int M, int recurrent_steps) {
+    if (!cache->x_prelude) core_cache_alloc_cpu_bufs(cache, core);
     if (recurrent_steps < 1) recurrent_steps = 1;
     if (recurrent_steps > cache->max_R) recurrent_steps = cache->max_R;
     cache->last_M = M;
@@ -1202,6 +1223,7 @@ void ama10_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
     if (ama10_ocl_core_forward_batched(core, cache, z_in, z_out, M_list, M_offsets, B, M_total, recurrent_steps) == 0) {
         return;
     }
+    if (!cache->x_prelude) core_cache_alloc_cpu_bufs(cache, core);
     if (recurrent_steps < 1) recurrent_steps = 1;
     if (recurrent_steps > cache->max_R) recurrent_steps = cache->max_R;
     cache->last_M = M_total;

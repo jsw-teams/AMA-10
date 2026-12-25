@@ -134,19 +134,23 @@ static void scratch_free(BatchScratch *s) {
     free(s->geo3d_in); free(s->geo3d_tgt);
 }
 
-/* Assign label-free Out-of-Band Structural Role Channel (50% RAW, 50% EXTERNAL->MODEL split at natural newline) */
+/* Assign label-free Out-of-Band Structural Role Channel:
+   ONLY split EXTERNAL->MODEL at a true natural newline boundary (Q\nA or multi-paragraph turn);
+   continuous single-paragraph prose stays cleanly AMA10_ROLE_RAW (zero arbitrary mid-word cuts!). */
 static void assign_labelfree_role_channel(AMA10BatchItem *item, int *role_buf, uint32_t rec_id) {
     int T = item->T;
-    if ((rec_id & 1U) == 0U || T < 16) {
-        for (int t = 0; t < T; ++t) role_buf[t] = AMA10_ROLE_RAW;
-    } else {
-        int split = T / 3;
+    int split = -1;
+    if (T >= 20 && (rec_id & 3U) != 0U) {
         for (int t = 8; t < (T * 2) / 3; ++t) {
             if (item->mod[t] == AMA10_MOD_TEXT && item->tokens[t] == '\n') {
                 split = t;
                 break;
             }
         }
+    }
+    if (split < 0) {
+        for (int t = 0; t < T; ++t) role_buf[t] = AMA10_ROLE_RAW;
+    } else {
         for (int t = 0; t <= split && t < T; ++t) role_buf[t] = AMA10_ROLE_EXTERNAL;
         for (int t = split + 1; t < T; ++t)       role_buf[t] = AMA10_ROLE_MODEL;
     }
@@ -196,6 +200,8 @@ int main(int argc, char **argv) {
     int use_gpu = 0;
     int ocl_platform = -1;
     int ocl_device = -1;
+    int upcycle_layers = 0;
+    int upcycle_bdec = 0;
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
     const char *ckpt_path = "ama10_ckpt.ama10";
@@ -223,6 +229,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
         else if (strcmp(argv[i], "--platform") == 0 && i + 1 < argc) ocl_platform = atoi(argv[++i]);
         else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) ocl_device = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--upcycle-layers") == 0 && i + 1 < argc) upcycle_layers = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--upcycle-bdec") == 0 && i + 1 < argc) upcycle_bdec = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
@@ -305,6 +313,23 @@ int main(int argc, char **argv) {
                 if (has_ds) ama10_dataset_free(&ds);
                 return 1;
             }
+            if (upcycle_layers > m.cfg.n_core_layers || upcycle_bdec > m.cfg.n_byte_dec_layers) {
+                int tgt_L  = (upcycle_layers > m.cfg.n_core_layers) ? upcycle_layers : m.cfg.n_core_layers;
+                int tgt_bd = (upcycle_bdec > m.cfg.n_byte_dec_layers) ? upcycle_bdec : m.cfg.n_byte_dec_layers;
+                AMA10Model up;
+                if (ama10_model_upcycle_from(&up, &m, tgt_L, tgt_bd) != 0) {
+                    fprintf(stderr, "[Error] Upcycling failed (%dL/%dB -> %dL/%dB)\n",
+                            m.cfg.n_core_layers, m.cfg.n_byte_dec_layers, tgt_L, tgt_bd);
+                    ama10_model_free(&m);
+                    if (has_ds) ama10_dataset_free(&ds);
+                    return 1;
+                }
+                printf("[Upcycle] Function-Preserving Identity Expansion: %dL Core / %dL ByteDec (%zu params) -> %dL Core / %dL ByteDec (%zu params)\n",
+                       m.cfg.n_core_layers, m.cfg.n_byte_dec_layers, m.params.total_numel,
+                       up.cfg.n_core_layers, up.cfg.n_byte_dec_layers, up.params.total_numel);
+                ama10_model_free(&m);
+                m = up;
+            }
             if (depth > 0) m.cfg.recurrent_steps = depth;
             ama10_model_set_qat_mode(&m, progressive_qat ? 0 : use_qat, progressive_qat ? 0 : use_quest);
             printf("[Resume] Loaded checkpoint <- %s\n", resume_path);
@@ -338,11 +363,8 @@ int main(int argc, char **argv) {
         for (int w = 0; w < n_threads; ++w) {
             ama10_worker_init(&workers[w], &m);
             if (use_batched_gpu) {
-                /* Batched GPU mode uses shared batch_ws caches; free unused per-worker caches */
-                ama10_core_cache_free(&workers[w].byte_enc_cache);
-                ama10_core_cache_free(&workers[w].core_cache);
-                ama10_core_cache_free(&workers[w].byte_dec_cache);
-                ama10_chunk_cache_free(&workers[w].chunk_cache);
+                /* Batched GPU mode uses shared batch_ws + VRAM; free all unused worker caches/grads */
+                ama10_worker_trim_batched_gpu(&workers[w]);
             }
         }
         int n_scratches = use_batched_gpu ? batch_size : n_threads;
@@ -523,7 +545,7 @@ int main(int argc, char **argv) {
                        avg_rat, sum_M / batch_size, sum_T / batch_size, gnorm);
                 fflush(stdout);
             }
-            if (s >= 2000 && s % 2000 == 0 && s < steps) {
+            if (s >= 1000 && s % 1000 == 0 && s < steps) {
                 const char *save_mid = out_path ? out_path : ckpt_path;
                 if (ama10_save_checkpoint(&m, save_mid) == 0) {
                     printf("  [AutoSave] Step %d checkpoint saved -> %s\n", s, save_mid);
