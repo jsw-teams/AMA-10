@@ -955,15 +955,24 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
             float mw = 0.5f * m->cfg.mtp_loss_weight;
             int v2 = 0, v3 = 0;
 
+            const uint8_t *kd_t2 = (item->kd_toks  && item->kd_len > 1) ? (item->kd_toks  + (size_t)item->kd_k) : NULL;
+            const uint8_t *kd_p2 = (item->kd_probs && item->kd_len > 1) ? (item->kd_probs + (size_t)item->kd_k) : NULL;
+            int kd_l2 = (item->kd_len > 1) ? (item->kd_len - 1) : 0;
+            const uint8_t *kd_t3 = (item->kd_toks  && item->kd_len > 2) ? (item->kd_toks  + (size_t)2 * item->kd_k) : NULL;
+            const uint8_t *kd_p3 = (item->kd_probs && item->kd_len > 2) ? (item->kd_probs + (size_t)2 * item->kd_k) : NULL;
+            int kd_l3 = (item->kd_len > 2) ? (item->kd_len - 2) : 0;
+
             ama10_linear_forward(log_m, m->o_out_buf, m->w_mtp2, NULL, T, D, V, 0, 0);
-            float ce2 = ama10_cross_entropy_forward_backward(dlog_m, log_m, tgt2, T, V, &v2);
+            float ce2 = ama10_ce_t2bkd_forward_backward(dlog_m, log_m, tgt2, T, V,
+                                                        kd_t2, kd_p2, kd_l2, item->kd_k, item->kd_alpha, &v2);
             if (run_backward && v2 > 0) {
                 for (size_t i = 0; i < (size_t)T * (size_t)V; ++i) dlog_m[i] *= mw;
                 ama10_linear_backward(do_out, m->dw_mtp2, NULL, dlog_m, m->o_out_buf, m->w_mtp2, T, D, V, 0, 0);
             }
 
             ama10_linear_forward(log_m, m->o_out_buf, m->w_mtp3, NULL, T, D, V, 0, 0);
-            float ce3 = ama10_cross_entropy_forward_backward(dlog_m, log_m, tgt3, T, V, &v3);
+            float ce3 = ama10_ce_t2bkd_forward_backward(dlog_m, log_m, tgt3, T, V,
+                                                        kd_t3, kd_p3, kd_l3, item->kd_k, item->kd_alpha, &v3);
             if (run_backward && v3 > 0) {
                 for (size_t i = 0; i < (size_t)T * (size_t)V; ++i) dlog_m[i] *= mw;
                 ama10_linear_backward(do_out, m->dw_mtp3, NULL, dlog_m, m->o_out_buf, m->w_mtp3, T, D, V, 0, 0);
@@ -1489,8 +1498,16 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                 int v2 = 0, v3 = 0;
                 float *dm2 = run_backward ? (dlogits_m2 + (size_t)toff * V) : NULL;
                 float *dm3 = run_backward ? (dlogits_m3 + (size_t)toff * V) : NULL;
-                float ce2 = ama10_cross_entropy_forward_backward(dm2, logits_m2 + (size_t)toff * V, tgt2, Tb, V, &v2);
-                float ce3 = ama10_cross_entropy_forward_backward(dm3, logits_m3 + (size_t)toff * V, tgt3, Tb, V, &v3);
+                const uint8_t *kd_t2 = (it->kd_toks  && it->kd_len > 1) ? (it->kd_toks  + (size_t)it->kd_k) : NULL;
+                const uint8_t *kd_p2 = (it->kd_probs && it->kd_len > 1) ? (it->kd_probs + (size_t)it->kd_k) : NULL;
+                int kd_l2 = (it->kd_len > 1) ? (it->kd_len - 1) : 0;
+                const uint8_t *kd_t3 = (it->kd_toks  && it->kd_len > 2) ? (it->kd_toks  + (size_t)2 * it->kd_k) : NULL;
+                const uint8_t *kd_p3 = (it->kd_probs && it->kd_len > 2) ? (it->kd_probs + (size_t)2 * it->kd_k) : NULL;
+                int kd_l3 = (it->kd_len > 2) ? (it->kd_len - 2) : 0;
+                float ce2 = ama10_ce_t2bkd_forward_backward(dm2, logits_m2 + (size_t)toff * V, tgt2, Tb, V,
+                                                            kd_t2, kd_p2, kd_l2, it->kd_k, it->kd_alpha, &v2);
+                float ce3 = ama10_ce_t2bkd_forward_backward(dm3, logits_m3 + (size_t)toff * V, tgt3, Tb, V,
+                                                            kd_t3, kd_p3, kd_l3, it->kd_k, it->kd_alpha, &v3);
                 float mw = 0.5f * m->cfg.mtp_loss_weight;
                 if (run_backward && v2 > 0) for (size_t i = 0; i < (size_t)Tb * (size_t)V; ++i) dm2[i] *= mw;
                 if (run_backward && v3 > 0) for (size_t i = 0; i < (size_t)Tb * (size_t)V; ++i) dm3[i] *= mw;

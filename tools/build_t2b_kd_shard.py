@@ -120,8 +120,9 @@ def main():
     ap.add_argument("--teacher", default="Qwen/Qwen2.5-1.5B-Instruct")
     ap.add_argument("--max-text", type=int, default=80000)
     ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--top-cand", type=int, default=64)
+    ap.add_argument("--top-cand", type=int, default=48)
     ap.add_argument("--top-k", type=int, default=8)
+    ap.add_argument("--en-zh-frac", type=float, default=0.35)
     args = ap.parse_args()
 
     rng = random.Random(20261223)
@@ -142,7 +143,7 @@ def main():
             pr_by_l[lid].append(tb)
 
     selected_txt = []
-    n_en_zh = int(args.max_text * 0.225)  # 22.5% EN, 22.5% ZH
+    n_en_zh = int(args.max_text * (args.en_zh_frac * 0.5))
     n_per_g = max(100, int((args.max_text - 2 * n_en_zh) / max(1, nl - 2)))
     for lid in range(nl):
         qas = list(set(qa_by_l[lid]))
