@@ -91,6 +91,9 @@ void ama10_chunker_init(AMA10Chunker *ch, const AMA10Config *cfg,
 void ama10_chunk_cache_alloc(AMA10ChunkCache *cache, int max_T, int D);
 void ama10_chunk_cache_free(AMA10ChunkCache *cache);
 
+int  ama10_chunker_encode_ex(const AMA10Chunker *ch, AMA10ChunkCache *cache,
+                             const float *x_in, const int *mod,
+                             const int *role, const int *tokens, int T);
 int  ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
                           const float *x_in, const int *mod, int T);
 

@@ -237,7 +237,8 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
 
             float max_dim = (float)(p->rows > p->cols ? p->rows : p->cols);
             float scale = 0.2f * sqrtf(max_dim);
-            float wd = opt->cfg.weight_decay;
+            /* Stabilized Moonlight/Kimi Muon weight decay (4x base WD) prevents 2D weight norm inflation */
+            float wd = opt->cfg.weight_decay * 4.0f;
             float decay = 1.0f - lr * wd;
             float step_sz = lr * scale;
 

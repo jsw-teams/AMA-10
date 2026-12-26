@@ -128,8 +128,9 @@ void ama10_chunk_cache_free(AMA10ChunkCache *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
-int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
-                         const float *x_in, const int *mod, int T) {
+int ama10_chunker_encode_ex(const AMA10Chunker *ch, AMA10ChunkCache *cache,
+                            const float *x_in, const int *mod,
+                            const int *role, const int *tokens, int T) {
     int D = ch->D;
     cache->T = T;
     for (int t = 0; t < T; ++t) cache->mod[t] = (mod ? (mod[t] % AMA10_NUM_MODS) : 0);
@@ -225,6 +226,13 @@ int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
             /* Modality-Lossless PS-DC: continuous Vision patches & Audio frames are already
                dense local aggregates; never drop them so spatial/acoustic fidelity stays lossless! */
             bt = 1;
+        } else if (ch->use_psdc &&
+                   ((tokens && tokens[t] == '\n') ||
+                    (role && role[t] != role[t - 1]))) {
+            /* Role-and-Boundary-Lossless PS-DC (2026.12.26):
+               Guarantees every structural newline (Q\nA boundary) and Out-of-Band Role transition
+               (EXTERNAL -> MODEL) enters the deep Concept Core without being skipped inside a chunk! */
+            bt = 1;
         } else {
             bt = (pt >= 0.5f) ? 1 : 0;
         }
@@ -262,6 +270,11 @@ int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
     float N = 1.0f / r;
     cache->ratio_loss = (N / (N - 1.0f)) * ((N - 1.0f) * F * G + (1.0f - F) * (1.0f - G));
     return M;
+}
+
+int ama10_chunker_encode(const AMA10Chunker *ch, AMA10ChunkCache *cache,
+                         const float *x_in, const int *mod, int T) {
+    return ama10_chunker_encode_ex(ch, cache, x_in, mod, NULL, NULL, T);
 }
 
 void ama10_chunker_decode(const AMA10Chunker *ch, AMA10ChunkCache *cache,

@@ -132,9 +132,12 @@ void ama10_model_free(AMA10Model *m);
 void ama10_model_set_qat_mode(AMA10Model *m, int use_qat, int use_hadamard);
 void ama10_model_print_summary(const AMA10Model *m);
 
-/* Function-Preserving Interleaved Identity Upcycling (LLaMA-Pro / AMA-10 Hybrid GDN:GQA + Byte-GQA):
-   Expands core layers and/or byte-decoder depth with exact identity residual init (wo=0, w_down=0),
-   guaranteeing bit-identical forward predictions at step 0 while multiplying active capacity. */
+/* Function-Preserving Tri-Axis Identity Upcycling (Core Depth + Byte-Enc/Dec GQA + SwiGLU d_ff):
+   Expands core layers, byte encoder/decoder depth (wo=0, w_down=0), and/or SwiGLU FFN width
+   (zero-init new w_down columns) with bit-exact step-0 preservation and immediate step-1 gradients. */
+int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
+                                int new_core_layers, int new_byte_enc_layers,
+                                int new_byte_dec_layers, int new_d_ff);
 int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
                              int new_core_layers, int new_byte_dec_layers);
 

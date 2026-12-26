@@ -330,12 +330,13 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     m->db_3d_in    = find_grad(&m->params, m->b_3d_in);
 
     /* Hierarchical Byte-Concept-Byte U-Net:
-       1L Byte-GDN Encoder (T) -> PS-DC+CSC -> Deep 1:1 GDN:GQA Core (M)
-       -> K-Layer Byte Decoder (1L=GDN, 2L=GDN+FlashAttn-2 Byte-GQA+RoPE!) */
+       K_e-Layer Byte Encoder (1L=GDN, 2L=GDN+FlashAttn-2 Byte-GQA+RoPE!) -> PS-DC+CSC
+       -> Deep 1:1 GDN:GQA Core (M) -> K_d-Layer Byte Decoder (1L=GDN, 2L=GDN+FlashGQA+RoPE!) */
     AMA10Config bcfg_enc = *cfg;
-    bcfg_enc.n_core_layers   = 1; /* layer 0 -> AMA10_LAYER_GDN */
+    bcfg_enc.n_core_layers   = (cfg->n_byte_enc_layers >= 1) ? cfg->n_byte_enc_layers : 1;
     bcfg_enc.recurrent_steps = 1;
     bcfg_enc.use_psdc        = 0;
+    m->cfg.n_byte_enc_layers = bcfg_enc.n_core_layers;
 
     AMA10Config bcfg_dec = bcfg_enc;
     bcfg_dec.n_core_layers = (cfg->n_byte_dec_layers >= 1) ? cfg->n_byte_dec_layers : 1;
@@ -585,7 +586,8 @@ void ama10_model_free(AMA10Model *m) {
 }
 
 static void copy_layer_weights(AMA10Layer *dst, const AMA10Layer *src) {
-    int D = dst->D, H = dst->n_heads, hd = dst->head_dim, d_ff = dst->d_ff;
+    int D = dst->D, H = dst->n_heads, hd = dst->head_dim;
+    int src_ff = src->d_ff, dst_ff = dst->d_ff;
     int kv_dim = (dst->type == AMA10_LAYER_GQA) ? (dst->n_kv_heads * hd) : D;
     memcpy(dst->g_norm1, src->g_norm1, (size_t)D * sizeof(float));
     memcpy(dst->wq,      src->wq,      (size_t)D * (size_t)D * sizeof(float));
@@ -602,9 +604,24 @@ static void copy_layer_weights(AMA10Layer *dst, const AMA10Layer *src) {
         memcpy(dst->gk_norm, src->gk_norm, (size_t)hd * sizeof(float));
     }
     memcpy(dst->g_norm2, src->g_norm2, (size_t)D * sizeof(float));
-    memcpy(dst->w_gate,  src->w_gate,  (size_t)d_ff * (size_t)D * sizeof(float));
-    memcpy(dst->w_up,    src->w_up,    (size_t)d_ff * (size_t)D * sizeof(float));
-    memcpy(dst->w_down,  src->w_down,  (size_t)D * (size_t)d_ff * sizeof(float));
+    /* Function-Preserving SwiGLU Width Upcycling (dst_ff >= src_ff):
+       Copies [0..src_ff-1] bit-exact, retains fresh random w_gate/w_up rows [src_ff..dst_ff-1],
+       and zeros new w_down columns [src_ff..dst_ff-1] -> exact 0.00e+00 step-0 diff & live step-1 grads! */
+    int copy_ff = (src_ff < dst_ff) ? src_ff : dst_ff;
+    memcpy(dst->w_gate, src->w_gate, (size_t)copy_ff * (size_t)D * sizeof(float));
+    memcpy(dst->w_up,   src->w_up,   (size_t)copy_ff * (size_t)D * sizeof(float));
+    if (src_ff == dst_ff) {
+        memcpy(dst->w_down, src->w_down, (size_t)D * (size_t)dst_ff * sizeof(float));
+    } else {
+        for (int r = 0; r < D; ++r) {
+            float *dr = dst->w_down + (size_t)r * (size_t)dst_ff;
+            const float *sr = src->w_down + (size_t)r * (size_t)src_ff;
+            memcpy(dr, sr, (size_t)copy_ff * sizeof(float));
+            if (dst_ff > copy_ff) {
+                memset(dr + copy_ff, 0, (size_t)(dst_ff - copy_ff) * sizeof(float));
+            }
+        }
+    }
 }
 
 static void zero_layer_residual_outs(AMA10Layer *ly) {
@@ -635,15 +652,21 @@ static void copy_flow_head(AMA10FlowHead *dst, const AMA10FlowHead *src) {
     memcpy(dst->b2,      src->b2,      (size_t)P * sizeof(float));
 }
 
-int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
-                             int new_core_layers, int new_byte_dec_layers) {
+int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
+                                int new_core_layers, int new_byte_enc_layers,
+                                int new_byte_dec_layers, int new_d_ff) {
     if (new_core_layers < src->cfg.n_core_layers) return -1;
+    int old_benc = (src->cfg.n_byte_enc_layers >= 1) ? src->cfg.n_byte_enc_layers : 1;
     int old_bdec = (src->cfg.n_byte_dec_layers >= 1) ? src->cfg.n_byte_dec_layers : 1;
+    if (new_byte_enc_layers < old_benc) new_byte_enc_layers = old_benc;
     if (new_byte_dec_layers < old_bdec) new_byte_dec_layers = old_bdec;
+    if (new_d_ff < src->cfg.d_ff) new_d_ff = src->cfg.d_ff;
 
     AMA10Config cfg = src->cfg;
     cfg.n_core_layers     = new_core_layers;
+    cfg.n_byte_enc_layers = new_byte_enc_layers;
     cfg.n_byte_dec_layers = new_byte_dec_layers;
+    cfg.d_ff              = new_d_ff;
     cfg.seed              = src->cfg.seed ^ 0xA1A10ULL;
     ama10_model_init(dst, &cfg);
 
@@ -693,10 +716,13 @@ int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
         dst->chunker.alpha_pool[0] = src->chunker.alpha_pool[0];
     }
 
-    /* 3. Copy byte_enc bit-exact */
+    /* 3. Copy & optionally expand byte_enc (e.g. 1L Byte-GDN -> 2L Byte-GDN + FlashGQA+RoPE!) */
     copy_core_norms(&dst->byte_enc, &src->byte_enc);
     for (int l = 0; l < src->byte_enc.n_layers; ++l) {
         copy_layer_weights(&dst->byte_enc.layers[l], &src->byte_enc.layers[l]);
+    }
+    for (int l = src->byte_enc.n_layers; l < dst->byte_enc.n_layers; ++l) {
+        zero_layer_residual_outs(&dst->byte_enc.layers[l]);
     }
 
     /* 4. Interleaved Pair Identity Upcycling for Concept Core (preserves exact 1:1 GDN:GQA parity!) */
@@ -729,6 +755,13 @@ int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
     return 0;
 }
 
+int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
+                             int new_core_layers, int new_byte_dec_layers) {
+    int old_benc = (src->cfg.n_byte_enc_layers >= 1) ? src->cfg.n_byte_enc_layers : 1;
+    return ama10_model_upcycle_from_ex(dst, src, new_core_layers, old_benc,
+                                       new_byte_dec_layers, src->cfg.d_ff);
+}
+
 void ama10_model_print_summary(const AMA10Model *m) {
     size_t mat2d = 0, other = 0;
     for (size_t i = 0; i < m->params.count; ++i) {
@@ -743,8 +776,9 @@ void ama10_model_print_summary(const AMA10Model *m) {
     printf("============================================================\n");
     printf("  d_model=%d | heads=%d (kv=%d, hd=%d) | d_ff=%d\n",
            m->cfg.d_model, m->cfg.n_heads, m->cfg.n_kv_heads, m->cfg.head_dim, m->cfg.d_ff);
-    printf("  Core stack: %d layers (1:1 Gated DeltaNet : GQA+RoPE) x R=%d loops | Byte-Dec=%dL\n",
+    printf("  Core stack: %d layers (1:1 Gated DeltaNet : GQA+RoPE) x R=%d loops | Byte-Enc=%dL | Byte-Dec=%dL\n",
            m->cfg.n_core_layers, m->cfg.recurrent_steps,
+           m->cfg.n_byte_enc_layers >= 1 ? m->cfg.n_byte_enc_layers : 1,
            m->cfg.n_byte_dec_layers >= 1 ? m->cfg.n_byte_dec_layers : 1);
     printf("  Omni streams: UTF-8(vocab=%d) | Vision(%d) | Audio(%d) | 3D-XYZRGB(%d)\n",
            m->cfg.vocab_size, m->cfg.vision_patch_dim, m->cfg.audio_frame_dim, m->cfg.geo3d_patch_dim);
@@ -912,7 +946,8 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
 
     /* 2. Hierarchical Byte-GDN Encoder (T) -> PS-DC+CSC Dynamic Chunking (T -> M) */
     ama10_core_forward(&m->byte_enc, &m->byte_enc_cache, m->x_in_buf, m->x_benc_buf, T, 1);
-    int M = ama10_chunker_encode(&m->chunker, &m->chunk_cache, m->x_benc_buf, item->mod, T);
+    int M = ama10_chunker_encode_ex(&m->chunker, &m->chunk_cache, m->x_benc_buf,
+                                    item->mod, item->role, item->tokens, T);
     rep.n_chunks = M;
     rep.actual_chunk_ratio = m->chunk_cache.actual_ratio;
     rep.chunk_ratio_loss = m->chunk_cache.ratio_loss;
@@ -955,24 +990,15 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
             float mw = 0.5f * m->cfg.mtp_loss_weight;
             int v2 = 0, v3 = 0;
 
-            const uint8_t *kd_t2 = (item->kd_toks  && item->kd_len > 1) ? (item->kd_toks  + (size_t)item->kd_k) : NULL;
-            const uint8_t *kd_p2 = (item->kd_probs && item->kd_len > 1) ? (item->kd_probs + (size_t)item->kd_k) : NULL;
-            int kd_l2 = (item->kd_len > 1) ? (item->kd_len - 1) : 0;
-            const uint8_t *kd_t3 = (item->kd_toks  && item->kd_len > 2) ? (item->kd_toks  + (size_t)2 * item->kd_k) : NULL;
-            const uint8_t *kd_p3 = (item->kd_probs && item->kd_len > 2) ? (item->kd_probs + (size_t)2 * item->kd_k) : NULL;
-            int kd_l3 = (item->kd_len > 2) ? (item->kd_len - 2) : 0;
-
             ama10_linear_forward(log_m, m->o_out_buf, m->w_mtp2, NULL, T, D, V, 0, 0);
-            float ce2 = ama10_ce_t2bkd_forward_backward(dlog_m, log_m, tgt2, T, V,
-                                                        kd_t2, kd_p2, kd_l2, item->kd_k, item->kd_alpha, &v2);
+            float ce2 = ama10_cross_entropy_forward_backward(dlog_m, log_m, tgt2, T, V, &v2);
             if (run_backward && v2 > 0) {
                 for (size_t i = 0; i < (size_t)T * (size_t)V; ++i) dlog_m[i] *= mw;
                 ama10_linear_backward(do_out, m->dw_mtp2, NULL, dlog_m, m->o_out_buf, m->w_mtp2, T, D, V, 0, 0);
             }
 
             ama10_linear_forward(log_m, m->o_out_buf, m->w_mtp3, NULL, T, D, V, 0, 0);
-            float ce3 = ama10_ce_t2bkd_forward_backward(dlog_m, log_m, tgt3, T, V,
-                                                        kd_t3, kd_p3, kd_l3, item->kd_k, item->kd_alpha, &v3);
+            float ce3 = ama10_cross_entropy_forward_backward(dlog_m, log_m, tgt3, T, V, &v3);
             if (run_backward && v3 > 0) {
                 for (size_t i = 0; i < (size_t)T * (size_t)V; ++i) dlog_m[i] *= mw;
                 ama10_linear_backward(do_out, m->dw_mtp3, NULL, dlog_m, m->o_out_buf, m->w_mtp3, T, D, V, 0, 0);
@@ -1401,9 +1427,9 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
     #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
 #endif
     for (b = 0; b < B; ++b) {
-        M_list[b] = ama10_chunker_encode(&m->chunker, &ws->chunk_caches[b],
-                                         ws->x_benc_cat + (size_t)T_offsets[b] * D,
-                                         items[b].mod, items[b].T);
+        M_list[b] = ama10_chunker_encode_ex(&m->chunker, &ws->chunk_caches[b],
+                                            ws->x_benc_cat + (size_t)T_offsets[b] * D,
+                                            items[b].mod, items[b].role, items[b].tokens, items[b].T);
     }
 
     int M_total = 0;
@@ -1498,16 +1524,8 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                 int v2 = 0, v3 = 0;
                 float *dm2 = run_backward ? (dlogits_m2 + (size_t)toff * V) : NULL;
                 float *dm3 = run_backward ? (dlogits_m3 + (size_t)toff * V) : NULL;
-                const uint8_t *kd_t2 = (it->kd_toks  && it->kd_len > 1) ? (it->kd_toks  + (size_t)it->kd_k) : NULL;
-                const uint8_t *kd_p2 = (it->kd_probs && it->kd_len > 1) ? (it->kd_probs + (size_t)it->kd_k) : NULL;
-                int kd_l2 = (it->kd_len > 1) ? (it->kd_len - 1) : 0;
-                const uint8_t *kd_t3 = (it->kd_toks  && it->kd_len > 2) ? (it->kd_toks  + (size_t)2 * it->kd_k) : NULL;
-                const uint8_t *kd_p3 = (it->kd_probs && it->kd_len > 2) ? (it->kd_probs + (size_t)2 * it->kd_k) : NULL;
-                int kd_l3 = (it->kd_len > 2) ? (it->kd_len - 2) : 0;
-                float ce2 = ama10_ce_t2bkd_forward_backward(dm2, logits_m2 + (size_t)toff * V, tgt2, Tb, V,
-                                                            kd_t2, kd_p2, kd_l2, it->kd_k, it->kd_alpha, &v2);
-                float ce3 = ama10_ce_t2bkd_forward_backward(dm3, logits_m3 + (size_t)toff * V, tgt3, Tb, V,
-                                                            kd_t3, kd_p3, kd_l3, it->kd_k, it->kd_alpha, &v3);
+                float ce2 = ama10_cross_entropy_forward_backward(dm2, logits_m2 + (size_t)toff * V, tgt2, Tb, V, &v2);
+                float ce3 = ama10_cross_entropy_forward_backward(dm3, logits_m3 + (size_t)toff * V, tgt3, Tb, V, &v3);
                 float mw = 0.5f * m->cfg.mtp_loss_weight;
                 if (run_backward && v2 > 0) for (size_t i = 0; i < (size_t)Tb * (size_t)V; ++i) dm2[i] *= mw;
                 if (run_backward && v3 > 0) for (size_t i = 0; i < (size_t)Tb * (size_t)V; ++i) dm3[i] *= mw;
@@ -2259,6 +2277,7 @@ int ama10_generate_3d_ply(AMA10Model *m, const char *prompt_utf8,
 
 static const char AMA10_MAGIC_V1[8] = { 'A','M','A','1','0','F','P','1' };
 static const char AMA10_MAGIC_V2[8] = { 'A','M','A','1','0','F','P','2' };
+static const char AMA10_MAGIC_V3[8] = { 'A','M','A','1','0','F','P','3' };
 static const char AMA10Q_MAGIC[8]   = { 'A','M','A','1','0','Q','2','B' };
 
 typedef struct {
@@ -2272,10 +2291,22 @@ typedef struct {
     uint64_t seed;
 } AMA10ConfigV1;
 
+typedef struct {
+    int d_model, n_heads, n_kv_heads, head_dim, d_ff;
+    int n_core_layers, recurrent_steps, vocab_size;
+    int vision_patch_dim, audio_frame_dim, geo3d_patch_dim;
+    int flow_hidden_dim, flow_steps, max_seq_len;
+    float target_chunk_ratio, ratio_loss_weight, jepa_loss_weight, mtp_loss_weight;
+    int use_qat_ternary, use_hadamard_quest, use_psdc;
+    int ngram2_buckets, ngram3_buckets;
+    uint64_t seed;
+    int n_byte_dec_layers;
+} AMA10ConfigV2;
+
 int ama10_save_checkpoint(const AMA10Model *m, const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
-    fwrite(AMA10_MAGIC_V2, 1, 8, fp);
+    fwrite(AMA10_MAGIC_V3, 1, 8, fp);
     fwrite(&m->cfg, sizeof(AMA10Config), 1, fp);
     uint64_t total = (uint64_t)m->params.total_numel;
     fwrite(&total, sizeof(uint64_t), 1, fp);
@@ -2296,18 +2327,25 @@ int ama10_load_checkpoint(AMA10Model *m, const char *path) {
     }
     AMA10Config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    if (memcmp(magic, AMA10_MAGIC_V2, 8) == 0) {
+    if (memcmp(magic, AMA10_MAGIC_V3, 8) == 0) {
         if (fread(&cfg, sizeof(AMA10Config), 1, fp) != 1) { fclose(fp); return -3; }
+    } else if (memcmp(magic, AMA10_MAGIC_V2, 8) == 0) {
+        AMA10ConfigV2 v2;
+        if (fread(&v2, sizeof(AMA10ConfigV2), 1, fp) != 1) { fclose(fp); return -3; }
+        memcpy(&cfg, &v2, sizeof(AMA10ConfigV2));
+        cfg.n_byte_enc_layers = 1;
     } else if (memcmp(magic, AMA10_MAGIC_V1, 8) == 0) {
         AMA10ConfigV1 v1;
         if (fread(&v1, sizeof(AMA10ConfigV1), 1, fp) != 1) { fclose(fp); return -3; }
         memcpy(&cfg, &v1, sizeof(AMA10ConfigV1));
         cfg.n_byte_dec_layers = 1;
+        cfg.n_byte_enc_layers = 1;
     } else {
         fclose(fp);
         return -2;
     }
     if (cfg.n_byte_dec_layers < 1) cfg.n_byte_dec_layers = 1;
+    if (cfg.n_byte_enc_layers < 1) cfg.n_byte_enc_layers = 1;
     uint64_t total = 0;
     if (fread(&total, sizeof(uint64_t), 1, fp) != 1) {
         fclose(fp);

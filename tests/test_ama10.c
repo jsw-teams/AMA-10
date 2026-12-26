@@ -694,19 +694,20 @@ static void test_batched_gpu_parity(void) {
     ama10_model_free(&m_bat);
 }
 
-/* 10. Function-Preserving Interleaved Identity Upcycling (4L/1B -> 8L/2B Byte-GDN:GQA) & GPU Parity */
+/* 10. Tri-Axis Function-Preserving Upcycling (Core 4L->8L + ByteEnc 1L->2L + ByteDec 1L->2L + SwiGLU d_ff 64->128) & GPU Parity */
 static void test_function_preserving_upcycle(void) {
-    printf("\n[Test 10] Function-Preserving Identity Upcycling (4L/1B -> 8L/2B Byte-GQA) & Checkpointed GPU Parity\n");
+    printf("\n[Test 10] Tri-Axis Function-Preserving Upcycling (4L/1BE/1BD/ff64 -> 8L/2BE/2BD/ff128) & GPU Parity\n");
     AMA10Config cfg = ama10_config_preset(AMA10_PRESET_MICRO);
     cfg.recurrent_steps = 2;
     cfg.seed = 20261221ULL;
 
     AMA10Model src, up;
     ama10_model_init(&src, &cfg);
-    int rc = ama10_model_upcycle_from(&up, &src, 8, 2);
-    CHECK(rc == 0 && up.core.n_layers == 8 && up.byte_dec.n_layers == 2 &&
-          up.byte_dec.layers[1].type == AMA10_LAYER_GQA,
-          "Upcycled 4L/1B (%zu params) -> 8L/2B Byte-GDN:GQA (%zu params)",
+    int rc = ama10_model_upcycle_from_ex(&up, &src, 8, 2, 2, 128);
+    CHECK(rc == 0 && up.core.n_layers == 8 && up.byte_enc.n_layers == 2 && up.byte_dec.n_layers == 2 &&
+          up.byte_enc.layers[1].type == AMA10_LAYER_GQA && up.byte_dec.layers[1].type == AMA10_LAYER_GQA &&
+          up.cfg.d_ff == 128,
+          "Tri-Axis Upcycled 4L/1BE/1BD/ff64 (%zu params) -> 8L/2BE/2BD/ff128 (%zu params)",
           src.params.total_numel, up.params.total_numel);
 
     int T = 12;
@@ -727,23 +728,31 @@ static void test_function_preserving_upcycle(void) {
         float d = fabsf(src.logits_buf[i] - up.logits_buf[i]);
         if (d > max_log_diff) max_log_diff = d;
     }
-    /* Verify new identity layers receive non-zero learning gradients on step 1! */
-    float gnorm_new_core = 0.0f, gnorm_new_bdec = 0.0f;
+    /* Verify new core, byte-enc GQA, byte-dec GQA, AND expanded SwiGLU w_down columns all receive live step-1 grads! */
+    float gnorm_new_core = 0.0f, gnorm_new_benc = 0.0f, gnorm_new_bdec = 0.0f, gnorm_new_ff = 0.0f;
     for (size_t i = 0; i < (size_t)cfg.d_model * (size_t)cfg.d_model; ++i) {
         gnorm_new_core += fabsf(up.core.layers[2].dwo[i]);
+        gnorm_new_benc += fabsf(up.byte_enc.layers[1].dwo[i]);
         gnorm_new_bdec += fabsf(up.byte_dec.layers[1].dwo[i]);
     }
-    CHECK(loss_diff < 1e-5f && max_log_diff < 1e-5f && gnorm_new_core > 1e-5f && gnorm_new_bdec > 1e-5f,
-          "Bit-exact step-0 preservation (loss_diff=%.2e, logit_diff=%.2e) + active new-layer grads (core=%.3f, bdec_gqa=%.3f)",
-          loss_diff, max_log_diff, gnorm_new_core, gnorm_new_bdec);
+    for (int r = 0; r < cfg.d_model; ++r) {
+        for (int c = cfg.d_ff; c < up.cfg.d_ff; ++c) {
+            gnorm_new_ff += fabsf(up.core.layers[0].dw_down[(size_t)r * (size_t)up.cfg.d_ff + (size_t)c]);
+        }
+    }
+    CHECK(loss_diff < 1e-5f && max_log_diff < 1e-5f &&
+          gnorm_new_core > 1e-5f && gnorm_new_benc > 1e-5f && gnorm_new_bdec > 1e-5f && gnorm_new_ff > 1e-5f,
+          "Bit-exact step-0 (loss=%.2e, log=%.2e) + live step-1 grads (core=%.3f, benc=%.3f, bdec=%.3f, ff_new=%.3f)",
+          loss_diff, max_log_diff, gnorm_new_core, gnorm_new_benc, gnorm_new_bdec, gnorm_new_ff);
 
-    /* Verify AMA10FP2 save/reload on 8L/2B model */
+    /* Verify AMA10FP3 save/reload on 8L/2BE/2BD/ff128 model */
     int sr = ama10_save_checkpoint(&up, "test_up_tmp.ama10");
     AMA10Model up2;
     int lr = ama10_load_checkpoint(&up2, "test_up_tmp.ama10");
     AMA10LossReport r_up2 = ama10_model_forward_backward(&up2, &item, 2, 0, 77ULL);
-    CHECK(sr == 0 && lr == 0 && up2.byte_dec.n_layers == 2 && fabsf(r_up.total_loss - r_up2.total_loss) < 1e-6f,
-          "AMA10FP2 save/reload bit-exact for 8L/2B Byte-GQA model (diff=%.2e)", fabsf(r_up.total_loss - r_up2.total_loss));
+    CHECK(sr == 0 && lr == 0 && up2.byte_enc.n_layers == 2 && up2.byte_dec.n_layers == 2 && up2.cfg.d_ff == 128 &&
+          fabsf(r_up.total_loss - r_up2.total_loss) < 1e-6f,
+          "AMA10FP3 save/reload bit-exact for 8L/2BE/2BD/ff128 model (diff=%.2e)", fabsf(r_up.total_loss - r_up2.total_loss));
     remove("test_up_tmp.ama10");
 
     /* Verify Layer-Checkpointed RTX 4050 GPU parity on the 8L Core + 2L Byte-GDN:GQA model! */

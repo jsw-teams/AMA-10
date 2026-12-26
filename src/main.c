@@ -135,14 +135,29 @@ static void scratch_free(BatchScratch *s) {
 }
 
 /* Assign label-free Out-of-Band Structural Role Channel:
-   50% of natural-newline records use EXTERNAL->MODEL, 50% stay RAW (aligns both chat & raw prose);
-   continuous single-paragraph prose always stays cleanly AMA10_ROLE_RAW (zero arbitrary mid-word cuts!). */
+   - Natural-newline records (Q\nA): 50% EXTERNAL->MODEL at '\n', 50% RAW.
+   - Continuous prose without '\n': ~15% clean UTF-8 boundary EXTERNAL->MODEL (aligns open-ended
+     continuation prompts in live-test/chat with training!), ~85% RAW. */
 static void assign_labelfree_role_channel(AMA10BatchItem *item, int *role_buf, uint32_t rec_id) {
     int T = item->T;
     int split = -1;
     if (T >= 20 && (rec_id & 1U) != 0U) {
         for (int t = 8; t < (T * 2) / 3; ++t) {
             if (item->mod[t] == AMA10_MOD_TEXT && item->tokens[t] == '\n') {
+                split = t;
+                break;
+            }
+        }
+    }
+    if (split < 0 && T >= 40 && (rec_id % 7U) == 0U) {
+        int target = T / 3;
+        for (int t = target; t < (T * 2) / 3; ++t) {
+            if (item->mod[t] != AMA10_MOD_TEXT) break;
+            int tk = item->tokens[t];
+            int nxt = (t + 1 < T) ? item->tokens[t + 1] : 0;
+            /* Clean UTF-8 boundary: space/comma/period or start of next multi-byte char */
+            if ((tk == ' ' || tk == ',' || tk == '.') ||
+                (t > target + 4 && (nxt < 0x80 || (nxt & 0xC0) != 0x80) && tk >= 0x80)) {
                 split = t;
                 break;
             }
@@ -191,6 +206,7 @@ int main(int argc, char **argv) {
     AMA10Preset preset = AMA10_PRESET_MICRO;
     int steps = 100;
     int batch_size = 8;
+    int grad_accum = 1;
     int group_size = 8;
     int depth = 0;
     int use_qat = 0;
@@ -201,7 +217,10 @@ int main(int argc, char **argv) {
     int ocl_platform = -1;
     int ocl_device = -1;
     int upcycle_layers = 0;
+    int upcycle_benc = 0;
     int upcycle_bdec = 0;
+    int upcycle_dff = 0;
+    float chunk_ratio_override = 0.0f;
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
     float ema_decay = 0.0f;
@@ -223,6 +242,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = parse_preset(argv[++i]);
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--batch-size") == 0 && i + 1 < argc) batch_size = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--accum") == 0 && i + 1 < argc) grad_accum = atoi(argv[++i]);
         else if (strcmp(argv[i], "--group-size") == 0 && i + 1 < argc) group_size = atoi(argv[++i]);
         else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = atoi(argv[++i]);
         else if (strcmp(argv[i], "--qat") == 0) use_qat = 1;
@@ -233,7 +253,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--platform") == 0 && i + 1 < argc) ocl_platform = atoi(argv[++i]);
         else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) ocl_device = atoi(argv[++i]);
         else if (strcmp(argv[i], "--upcycle-layers") == 0 && i + 1 < argc) upcycle_layers = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--upcycle-benc") == 0 && i + 1 < argc) upcycle_benc = atoi(argv[++i]);
         else if (strcmp(argv[i], "--upcycle-bdec") == 0 && i + 1 < argc) upcycle_bdec = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--upcycle-dff") == 0 && i + 1 < argc) upcycle_dff = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--chunk-ratio") == 0 && i + 1 < argc) chunk_ratio_override = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ema") == 0 && i + 1 < argc) ema_decay = (float)atof(argv[++i]);
@@ -339,22 +362,33 @@ int main(int argc, char **argv) {
                 if (has_ds) ama10_dataset_free(&ds);
                 return 1;
             }
-            if (upcycle_layers > m.cfg.n_core_layers || upcycle_bdec > m.cfg.n_byte_dec_layers) {
-                int tgt_L  = (upcycle_layers > m.cfg.n_core_layers) ? upcycle_layers : m.cfg.n_core_layers;
-                int tgt_bd = (upcycle_bdec > m.cfg.n_byte_dec_layers) ? upcycle_bdec : m.cfg.n_byte_dec_layers;
+            if (upcycle_layers > m.cfg.n_core_layers ||
+                upcycle_benc   > m.cfg.n_byte_enc_layers ||
+                upcycle_bdec   > m.cfg.n_byte_dec_layers ||
+                upcycle_dff    > m.cfg.d_ff) {
+                int tgt_L  = (upcycle_layers > m.cfg.n_core_layers)     ? upcycle_layers : m.cfg.n_core_layers;
+                int tgt_be = (upcycle_benc   > m.cfg.n_byte_enc_layers) ? upcycle_benc   : m.cfg.n_byte_enc_layers;
+                int tgt_bd = (upcycle_bdec   > m.cfg.n_byte_dec_layers) ? upcycle_bdec   : m.cfg.n_byte_dec_layers;
+                int tgt_ff = (upcycle_dff    > m.cfg.d_ff)              ? upcycle_dff    : m.cfg.d_ff;
                 AMA10Model up;
-                if (ama10_model_upcycle_from(&up, &m, tgt_L, tgt_bd) != 0) {
-                    fprintf(stderr, "[Error] Upcycling failed (%dL/%dB -> %dL/%dB)\n",
-                            m.cfg.n_core_layers, m.cfg.n_byte_dec_layers, tgt_L, tgt_bd);
+                if (ama10_model_upcycle_from_ex(&up, &m, tgt_L, tgt_be, tgt_bd, tgt_ff) != 0) {
+                    fprintf(stderr, "[Error] Tri-Axis Upcycling failed (%dL/%dBE/%dBD/ff=%d -> %dL/%dBE/%dBD/ff=%d)\n",
+                            m.cfg.n_core_layers, m.cfg.n_byte_enc_layers, m.cfg.n_byte_dec_layers, m.cfg.d_ff,
+                            tgt_L, tgt_be, tgt_bd, tgt_ff);
                     ama10_model_free(&m);
                     if (has_ds) ama10_dataset_free(&ds);
                     return 1;
                 }
-                printf("[Upcycle] Function-Preserving Identity Expansion: %dL Core / %dL ByteDec (%zu params) -> %dL Core / %dL ByteDec (%zu params)\n",
-                       m.cfg.n_core_layers, m.cfg.n_byte_dec_layers, m.params.total_numel,
-                       up.cfg.n_core_layers, up.cfg.n_byte_dec_layers, up.params.total_numel);
+                printf("[Upcycle] Tri-Axis Function-Preserving Expansion: %dL/%dBE/%dBD d_ff=%d (%zu params) -> %dL/%dBE/%dBD d_ff=%d (%zu params)\n",
+                       m.cfg.n_core_layers, m.cfg.n_byte_enc_layers, m.cfg.n_byte_dec_layers, m.cfg.d_ff, m.params.total_numel,
+                       up.cfg.n_core_layers, up.cfg.n_byte_enc_layers, up.cfg.n_byte_dec_layers, up.cfg.d_ff, up.params.total_numel);
                 ama10_model_free(&m);
                 m = up;
+            }
+            if (chunk_ratio_override >= 0.15f && chunk_ratio_override <= 0.90f) {
+                m.cfg.target_chunk_ratio = chunk_ratio_override;
+                m.chunker.target_ratio   = chunk_ratio_override;
+                printf("[PS-DC] Target chunk ratio updated -> %.2f\n", chunk_ratio_override);
             }
             if (depth > 0) m.cfg.recurrent_steps = depth;
             ama10_model_set_qat_mode(&m, progressive_qat ? 0 : use_qat, progressive_qat ? 0 : use_quest);
@@ -424,9 +458,10 @@ int main(int argc, char **argv) {
         int qat_switch_step = progressive_qat ? (int)(steps * 0.65f) : -1;
         int qat_engaged = 0;
 
-        /* Optional Exponential Moving Average (EMA) Weight Averaging over cooldown half of training */
+        /* Optional Exponential Moving Average (EMA) Weight Averaging over final 25% cooldown window */
+        if (grad_accum < 1) grad_accum = 1;
         int use_ema = (ema_decay > 0.0f && ema_decay < 1.0f) ? 1 : 0;
-        int ema_start_step = steps / 2;
+        int ema_start_step = (steps * 3) / 4;
         int ema_active = 0;
         float **ema_bufs = NULL;
         if (use_ema) {
@@ -435,6 +470,15 @@ int main(int argc, char **argv) {
                 ema_bufs[i] = ama10_alloc_f32(m.params.items[i].numel);
             }
             printf("[Train] EMA Weight Averaging enabled (decay=%.4f, starts at step %d)\n", ema_decay, ema_start_step);
+        }
+        float **accum_bufs = NULL;
+        if (grad_accum > 1) {
+            accum_bufs = (float **)calloc(m.params.count, sizeof(float *));
+            for (size_t i = 0; i < m.params.count; ++i) {
+                accum_bufs[i] = ama10_alloc_f32(m.params.items[i].numel);
+            }
+            printf("[Train] Gradient Accumulation enabled: micro_batch=%d x accum=%d (eff_batch=%d)\n",
+                   batch_size, grad_accum, batch_size * grad_accum);
         }
 
         uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
@@ -454,112 +498,172 @@ int main(int argc, char **argv) {
                 printf("  [Progressive-QAT] Step %d: Engaged Native BitNet b1.58 + QuEST FWHT!\n", s);
             }
 
-            for (int b = 0; b < batch_size; ++b) {
-                batch_ids[b] = has_ds
-                    ? (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records)
-                    : (uint32_t)((s - 1) * batch_size + b);
-            }
-
             double avg_tot = 0.0, avg_txt = 0.0, avg_mtp = 0.0, avg_vis = 0.0, avg_aud = 0.0, avg_3d = 0.0, avg_jepa = 0.0, avg_rat = 0.0;
             int sum_T = 0, sum_M = 0;
+            int v_ac = 0, a_ac = 0, g3_ac = 0;
 
-            if (use_batched_gpu) {
-                for (int b = 0; b < batch_size; ++b) {
-                    BatchScratch *sc = &scratches[b];
-                    if (has_ds) {
-                        ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
-                                                      sc->mod, sc->toks, sc->tgts,
-                                                      sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                                      sc->aud_in, sc->aud_tgt, sc->aud_has,
-                                                      sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &batch_items[b]);
-                        assign_labelfree_role_channel(&batch_items[b], sc->role, batch_ids[b]);
-                        if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &batch_items[b]);
-                    } else {
-                        build_fallback_sample((int)batch_ids[b], &m.cfg,
-                                              sc->mod, sc->toks, sc->tgts,
-                                              sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                              sc->aud_in, sc->aud_tgt, sc->aud_has, &batch_items[b]);
-                    }
-                    batch_fseeds[b] = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
+            if (accum_bufs) {
+                for (size_t pi = 0; pi < m.params.count; ++pi) {
+                    ama10_zero_f32(accum_bufs[pi], m.params.items[pi].numel);
                 }
-                int cnt_v = 0, cnt_a = 0;
-#ifdef AMA10_USE_OPENMP
-                double pt0 = omp_get_wtime();
-#endif
-                AMA10LossReport br = ama10_model_batch_forward_backward(
-                    &m, &batch_ws, workers, n_threads, batch_items, batch_size,
-                    m.cfg.recurrent_steps, 1, batch_fseeds, &cnt_v, &cnt_a, &sum_T, &sum_M);
-#ifdef AMA10_USE_OPENMP
-                double pt1 = omp_get_wtime();
-                if (getenv("AMA10_PROFILE")) {
-                    printf("    [PROF step %d] batch_fb=%.1f ms\n", s, (pt1 - pt0) * 1000.0);
-                    fflush(stdout);
-                }
-#endif
-                avg_tot  = br.total_loss;
-                avg_txt  = br.text_ce_loss;
-                avg_mtp  = br.mtp_loss;
-                avg_jepa = br.jepa_loss;
-                avg_vis  = br.vision_flow_loss;
-                avg_aud  = br.audio_flow_loss;
-                avg_3d   = br.geo3d_flow_loss;
-                avg_rat  = br.actual_chunk_ratio;
-            } else {
-                for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
-
-                double sum_tot = 0.0, sum_txt = 0.0, sum_mtp = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_3d = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
-                int cnt_vis = 0, cnt_aud = 0, cnt_3d = 0;
-
-                int b;
-#ifdef AMA10_USE_OPENMP
-                #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
-                    reduction(+:sum_tot,sum_txt,sum_mtp,sum_vis,sum_aud,sum_3d,sum_jepa,sum_rat,cnt_vis,cnt_aud,cnt_3d,sum_T,sum_M)
-#endif
-                for (b = 0; b < batch_size; ++b) {
-                    int tid = 0;
-#ifdef AMA10_USE_OPENMP
-                    tid = omp_get_thread_num();
-#endif
-                    BatchScratch *sc = &scratches[tid];
-                    AMA10BatchItem item;
-                    if (has_ds) {
-                        ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
-                                                      sc->mod, sc->toks, sc->tgts,
-                                                      sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                                      sc->aud_in, sc->aud_tgt, sc->aud_has,
-                                                      sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &item);
-                        assign_labelfree_role_channel(&item, sc->role, batch_ids[b]);
-                        if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &item);
-                    } else {
-                        build_fallback_sample((int)batch_ids[b], &m.cfg,
-                                              sc->mod, sc->toks, sc->tgts,
-                                              sc->vis_in, sc->vis_tgt, sc->vis_has,
-                                              sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
-                    }
-                    uint64_t fseed = (uint64_t)s * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
-                    AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
-                    sum_tot  += r.total_loss;
-                    sum_txt  += r.text_ce_loss;
-                    sum_mtp  += r.mtp_loss;
-                    sum_jepa += r.jepa_loss;
-                    if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
-                    if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
-                    if (r.geo3d_flow_loss  > 0.0f) { sum_3d  += r.geo3d_flow_loss;  cnt_3d++;  }
-                    sum_rat += r.actual_chunk_ratio;
-                    sum_T   += item.T;
-                    sum_M   += r.n_chunks;
-                }
-
-                ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
-                avg_tot  = sum_tot / batch_size;
-                avg_txt  = sum_txt / batch_size;
-                avg_mtp  = sum_mtp / batch_size;
-                avg_jepa = sum_jepa / batch_size;
-                avg_vis  = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
-                avg_aud  = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
-                avg_3d   = cnt_3d  > 0 ? sum_3d  / cnt_3d  : 0.0;
-                avg_rat  = sum_rat / batch_size;
             }
+
+            for (int ac = 0; ac < grad_accum; ++ac) {
+                for (int b = 0; b < batch_size; ++b) {
+                    batch_ids[b] = has_ds
+                        ? (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records)
+                        : (uint32_t)(((s - 1) * grad_accum + ac) * batch_size + b);
+                }
+
+                double m_tot = 0.0, m_txt = 0.0, m_mtp = 0.0, m_vis = 0.0, m_aud = 0.0, m_3d = 0.0, m_jepa = 0.0, m_rat = 0.0;
+                int m_T = 0, m_M = 0;
+
+                if (use_batched_gpu) {
+                    for (int b = 0; b < batch_size; ++b) {
+                        BatchScratch *sc = &scratches[b];
+                        if (has_ds) {
+                            ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
+                                                          sc->mod, sc->toks, sc->tgts,
+                                                          sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                          sc->aud_in, sc->aud_tgt, sc->aud_has,
+                                                          sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &batch_items[b]);
+                            assign_labelfree_role_channel(&batch_items[b], sc->role, batch_ids[b]);
+                            if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &batch_items[b]);
+                        } else {
+                            build_fallback_sample((int)batch_ids[b], &m.cfg,
+                                                  sc->mod, sc->toks, sc->tgts,
+                                                  sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                  sc->aud_in, sc->aud_tgt, sc->aud_has, &batch_items[b]);
+                        }
+                        batch_fseeds[b] = (uint64_t)(s * grad_accum + ac) * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
+                    }
+                    int cnt_v = 0, cnt_a = 0;
+#ifdef AMA10_USE_OPENMP
+                    double pt0 = omp_get_wtime();
+#endif
+                    AMA10LossReport br = ama10_model_batch_forward_backward(
+                        &m, &batch_ws, workers, n_threads, batch_items, batch_size,
+                        m.cfg.recurrent_steps, 1, batch_fseeds, &cnt_v, &cnt_a, &m_T, &m_M);
+#ifdef AMA10_USE_OPENMP
+                    double pt1 = omp_get_wtime();
+                    if (getenv("AMA10_PROFILE")) {
+                        printf("    [PROF step %d.%d] batch_fb=%.1f ms\n", s, ac, (pt1 - pt0) * 1000.0);
+                        fflush(stdout);
+                    }
+#endif
+                    m_tot  = br.total_loss;
+                    m_txt  = br.text_ce_loss;
+                    m_mtp  = br.mtp_loss;
+                    m_jepa = br.jepa_loss;
+                    m_vis  = br.vision_flow_loss;
+                    m_aud  = br.audio_flow_loss;
+                    m_3d   = br.geo3d_flow_loss;
+                    m_rat  = br.actual_chunk_ratio;
+                } else {
+                    for (int w = 0; w < n_threads; ++w) ama10_param_zero_grad(&workers[w].params);
+
+                    double sum_tot = 0.0, sum_txt = 0.0, sum_mtp = 0.0, sum_vis = 0.0, sum_aud = 0.0, sum_3d = 0.0, sum_jepa = 0.0, sum_rat = 0.0;
+                    int cnt_vis = 0, cnt_aud = 0, cnt_3d = 0;
+
+                    int b;
+#ifdef AMA10_USE_OPENMP
+                    #pragma omp parallel for num_threads(n_threads) schedule(dynamic) \
+                        reduction(+:sum_tot,sum_txt,sum_mtp,sum_vis,sum_aud,sum_3d,sum_jepa,sum_rat,cnt_vis,cnt_aud,cnt_3d,m_T,m_M)
+#endif
+                    for (b = 0; b < batch_size; ++b) {
+                        int tid = 0;
+#ifdef AMA10_USE_OPENMP
+                        tid = omp_get_thread_num();
+#endif
+                        BatchScratch *sc = &scratches[tid];
+                        AMA10BatchItem item;
+                        if (has_ds) {
+                            ama10_dataset_make_batch_item(&ds, batch_ids[b], &m.cfg,
+                                                          sc->mod, sc->toks, sc->tgts,
+                                                          sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                          sc->aud_in, sc->aud_tgt, sc->aud_has,
+                                                          sc->geo3d_in, sc->geo3d_tgt, sc->geo3d_has, &item);
+                            assign_labelfree_role_channel(&item, sc->role, batch_ids[b]);
+                            if (has_kd) ama10_kd_attach_item(&kd_shard, batch_ids[b], kd_alpha, &item);
+                        } else {
+                            build_fallback_sample((int)batch_ids[b], &m.cfg,
+                                                  sc->mod, sc->toks, sc->tgts,
+                                                  sc->vis_in, sc->vis_tgt, sc->vis_has,
+                                                  sc->aud_in, sc->aud_tgt, sc->aud_has, &item);
+                        }
+                        uint64_t fseed = (uint64_t)(s * grad_accum + ac) * 1009ULL + (uint64_t)b * 131ULL + 17ULL;
+                        AMA10LossReport r = ama10_model_forward_backward(&workers[tid], &item, m.cfg.recurrent_steps, 1, fseed);
+                        sum_tot  += r.total_loss;
+                        sum_txt  += r.text_ce_loss;
+                        sum_mtp  += r.mtp_loss;
+                        sum_jepa += r.jepa_loss;
+                        if (r.vision_flow_loss > 0.0f) { sum_vis += r.vision_flow_loss; cnt_vis++; }
+                        if (r.audio_flow_loss  > 0.0f) { sum_aud += r.audio_flow_loss;  cnt_aud++; }
+                        if (r.geo3d_flow_loss  > 0.0f) { sum_3d  += r.geo3d_flow_loss;  cnt_3d++;  }
+                        sum_rat += r.actual_chunk_ratio;
+                        m_T     += item.T;
+                        m_M     += r.n_chunks;
+                    }
+
+                    ama10_worker_reduce_grads(&m, workers, n_threads, 1.0f / (float)batch_size);
+                    m_tot  = sum_tot / batch_size;
+                    m_txt  = sum_txt / batch_size;
+                    m_mtp  = sum_mtp / batch_size;
+                    m_jepa = sum_jepa / batch_size;
+                    m_vis  = cnt_vis > 0 ? sum_vis / cnt_vis : 0.0;
+                    m_aud  = cnt_aud > 0 ? sum_aud / cnt_aud : 0.0;
+                    m_3d   = cnt_3d  > 0 ? sum_3d  / cnt_3d  : 0.0;
+                    m_rat  = sum_rat / batch_size;
+                }
+
+                if (accum_bufs) {
+                    int np = (int)m.params.count;
+                    int pi;
+#ifdef AMA10_USE_OPENMP
+                    #pragma omp parallel for schedule(dynamic)
+#endif
+                    for (pi = 0; pi < np; ++pi) {
+                        float *ab = accum_bufs[pi];
+                        const float *gp = m.params.items[pi].grad;
+                        size_t nn = m.params.items[pi].numel;
+                        for (size_t j = 0; j < nn; ++j) ab[j] += gp[j];
+                    }
+                }
+                avg_tot  += m_tot;
+                avg_txt  += m_txt;
+                avg_mtp  += m_mtp;
+                avg_jepa += m_jepa;
+                if (m_vis > 0.0) { avg_vis += m_vis; v_ac++; }
+                if (m_aud > 0.0) { avg_aud += m_aud; a_ac++; }
+                if (m_3d  > 0.0) { avg_3d  += m_3d;  g3_ac++; }
+                avg_rat  += m_rat;
+                sum_T    += m_T;
+                sum_M    += m_M;
+            }
+            if (accum_bufs) {
+                float inv_ac = 1.0f / (float)grad_accum;
+                int np = (int)m.params.count;
+                int pi;
+#ifdef AMA10_USE_OPENMP
+                #pragma omp parallel for schedule(dynamic)
+#endif
+                for (pi = 0; pi < np; ++pi) {
+                    float *gp = m.params.items[pi].grad;
+                    const float *ab = accum_bufs[pi];
+                    size_t nn = m.params.items[pi].numel;
+                    for (size_t j = 0; j < nn; ++j) gp[j] = ab[j] * inv_ac;
+                }
+            }
+            avg_tot  /= (double)grad_accum;
+            avg_txt  /= (double)grad_accum;
+            avg_mtp  /= (double)grad_accum;
+            avg_jepa /= (double)grad_accum;
+            avg_vis   = v_ac  > 0 ? (avg_vis / (double)v_ac)  : 0.0;
+            avg_aud   = a_ac  > 0 ? (avg_aud / (double)a_ac)  : 0.0;
+            avg_3d    = g3_ac > 0 ? (avg_3d  / (double)g3_ac) : 0.0;
+            avg_rat  /= (double)grad_accum;
+            sum_T    /= grad_accum;
+            sum_M    /= grad_accum;
 
             float lr_scale = 1.0f;
             if (s <= warmup) lr_scale = (float)s / (float)warmup;
@@ -624,9 +728,14 @@ int main(int argc, char **argv) {
 #endif
         double elapsed = wall_t1 - wall_t0;
         printf("[Train] Finished %d steps (%d samples) in %.2fs (%.1f ms/step, %.1f samples/s)\n",
-               steps, steps * batch_size, elapsed,
+               steps, steps * batch_size * grad_accum, elapsed,
                (elapsed * 1000.0) / (double)(steps > 0 ? steps : 1),
-               (double)(steps * batch_size) / (elapsed > 1e-4 ? elapsed : 1e-4));
+               (double)(steps * batch_size * grad_accum) / (elapsed > 1e-4 ? elapsed : 1e-4));
+
+        if (accum_bufs) {
+            for (size_t i = 0; i < m.params.count; ++i) free(accum_bufs[i]);
+            free(accum_bufs);
+        }
 
         if (use_ema && ema_active) {
             for (size_t i = 0; i < m.params.count; ++i) {
