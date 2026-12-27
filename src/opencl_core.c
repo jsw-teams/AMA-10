@@ -285,7 +285,15 @@ static const char *AMA10_CORE_OCL_K4 =
 "        red[d] = qd * k_norm[kbase + d];\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        float dot = 0.0f;\n"
-"        for (int j = 0; j < hd; ++j) dot += red[j];\n"
+"        if ((hd & (hd - 1)) == 0) {\n"
+"            for (int ro = hd >> 1; ro > 0; ro >>= 1) {\n"
+"                if (d < ro) red[d] += red[d + ro];\n"
+"                barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            }\n"
+"            dot = red[0];\n"
+"        } else {\n"
+"            for (int j = 0; j < hd; ++j) dot += red[j];\n"
+"        }\n"
 "        float sc = dot * scale;\n"
 "        float m_new = fmax(m_max, sc);\n"
 "        float a = exp(m_max - m_new);\n"
@@ -297,7 +305,8 @@ static const char *AMA10_CORE_OCL_K4 =
 "    }\n"
 "    mix_out[((size_t)gt * (size_t)H + (size_t)h) * (size_t)hd + (size_t)d] = acc / l_sum;\n"
 "    if (d == 0) lse[(size_t)gt * (size_t)H + (size_t)h] = m_max + log(l_sum);\n"
-"}\n"
+"}\n";
+static const char *AMA10_CORE_OCL_K4B =
 "__kernel void core_gqa_bwd_dq(\n"
 "    __global const float* restrict q_norm, __global const float* restrict k_norm,\n"
 "    __global const float* restrict v, __global const float* restrict dmix_out,\n"
@@ -324,7 +333,15 @@ static const char *AMA10_CORE_OCL_K4 =
 "    r1[d] = dyd * yd;\n"
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    float Di = 0.0f;\n"
-"    for (int j = 0; j < hd; ++j) Di += r1[j];\n"
+"    if ((hd & (hd - 1)) == 0) {\n"
+"        for (int ro = hd >> 1; ro > 0; ro >>= 1) {\n"
+"            if (d < ro) r1[d] += r1[d + ro];\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        Di = r1[0];\n"
+"    } else {\n"
+"        for (int j = 0; j < hd; ++j) Di += r1[j];\n"
+"    }\n"
 "    if (d == 0) D_buf[(size_t)gt * (size_t)H + (size_t)h] = Di;\n"
 "    float lse_i = lse[(size_t)gt * (size_t)H + (size_t)h];\n"
 "    float dqd = 0.0f;\n"
@@ -336,7 +353,15 @@ static const char *AMA10_CORE_OCL_K4 =
 "        r2[d] = dyd * v[kbase + d];\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        float dot = 0.0f, dp = 0.0f;\n"
-"        for (int j = 0; j < hd; ++j) { dot += r1[j]; dp += r2[j]; }\n"
+"        if ((hd & (hd - 1)) == 0) {\n"
+"            for (int ro = hd >> 1; ro > 0; ro >>= 1) {\n"
+"                if (d < ro) { r1[d] += r1[d + ro]; r2[d] += r2[d + ro]; }\n"
+"                barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            }\n"
+"            dot = r1[0]; dp = r2[0];\n"
+"        } else {\n"
+"            for (int j = 0; j < hd; ++j) { dot += r1[j]; dp += r2[j]; }\n"
+"        }\n"
 "        float p = exp(dot * scale - lse_i);\n"
 "        float ds = p * (dp - Di) * scale;\n"
 "        dqd = fma(ds, kd, dqd);\n"
@@ -381,7 +406,15 @@ static const char *AMA10_CORE_OCL_K5 =
 "            r2[d] = dyd * vd;\n"
 "            barrier(CLK_LOCAL_MEM_FENCE);\n"
 "            float dot = 0.0f, dp = 0.0f;\n"
-"            for (int j = 0; j < hd; ++j) { dot += r1[j]; dp += r2[j]; }\n"
+"            if ((hd & (hd - 1)) == 0) {\n"
+"                for (int ro = hd >> 1; ro > 0; ro >>= 1) {\n"
+"                    if (d < ro) { r1[d] += r1[d + ro]; r2[d] += r2[d + ro]; }\n"
+"                    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"                }\n"
+"                dot = r1[0]; dp = r2[0];\n"
+"            } else {\n"
+"                for (int j = 0; j < hd; ++j) { dot += r1[j]; dp += r2[j]; }\n"
+"            }\n"
 "            float p = exp(dot * scale - lse[(size_t)gt * (size_t)H + (size_t)h]);\n"
 "            float ds = p * (dp - D_buf[(size_t)gt * (size_t)H + (size_t)h]) * scale;\n"
 "            dvd = fma(p, dyd, dvd);\n"
@@ -391,6 +424,82 @@ static const char *AMA10_CORE_OCL_K5 =
 "    }\n"
 "    dk_rope[kbase + d] = dkd;\n"
 "    dv[kbase + d] = dvd;\n"
+"}\n";
+
+static const char *AMA10_CORE_OCL_K6 =
+"__kernel void core_moe_gather(\n"
+"    __global float* restrict dst, __global const float* restrict src,\n"
+"    __global const int* restrict ids, const int id_off, const int Me, const int D)\n"
+"{\n"
+"    int idx = get_global_id(0);\n"
+"    if (idx < Me * D) {\n"
+"        int r = idx / D;\n"
+"        int d = idx - r * D;\n"
+"        dst[idx] = src[(size_t)ids[id_off + r] * (size_t)D + (size_t)d];\n"
+"    }\n"
+"}\n"
+"__kernel void core_moe_gather_scaled(\n"
+"    __global float* restrict dst, __global const float* restrict src,\n"
+"    __global const int* restrict ids, __global const float* restrict w,\n"
+"    const int id_off, const int Me, const int D)\n"
+"{\n"
+"    int idx = get_global_id(0);\n"
+"    if (idx < Me * D) {\n"
+"        int r = idx / D;\n"
+"        int d = idx - r * D;\n"
+"        dst[idx] = w[id_off + r] * src[(size_t)ids[id_off + r] * (size_t)D + (size_t)d];\n"
+"    }\n"
+"}\n"
+"__kernel void core_moe_scatter_add(\n"
+"    __global float* restrict dst, __global const float* restrict src,\n"
+"    __global const int* restrict ids, __global const float* restrict w,\n"
+"    const int id_off, const int use_w, const int Me, const int D)\n"
+"{\n"
+"    int idx = get_global_id(0);\n"
+"    if (idx < Me * D) {\n"
+"        int r = idx / D;\n"
+"        int d = idx - r * D;\n"
+"        float sc = use_w ? w[id_off + r] : 1.0f;\n"
+"        dst[(size_t)ids[id_off + r] * (size_t)D + (size_t)d] += sc * src[idx];\n"
+"    }\n"
+"}\n"
+"__kernel void core_moe_softmax(\n"
+"    __global float* restrict pr, __global const float* restrict logits,\n"
+"    const int M, const int E)\n"
+"{\n"
+"    int m = get_global_id(0);\n"
+"    if (m >= M) return;\n"
+"    size_t base = (size_t)m * (size_t)E;\n"
+"    float mx = logits[base];\n"
+"    for (int e = 1; e < E; ++e) mx = fmax(mx, logits[base + e]);\n"
+"    float sm = 0.0f;\n"
+"    for (int e = 0; e < E; ++e) { float v = exp(logits[base + e] - mx); pr[base + e] = v; sm += v; }\n"
+"    float inv_s = 1.0f / (sm + 1e-12f);\n"
+"    for (int e = 0; e < E; ++e) pr[base + e] *= inv_s;\n"
+"}\n"
+"__kernel void core_moe_dot_scatter(\n"
+"    __global float* restrict dp, __global const float* restrict a,\n"
+"    __global const float* restrict b, __global const int* restrict ids,\n"
+"    const int id_off, const int Me, const int D, const int E, const int e_idx)\n"
+"{\n"
+"    int r = get_global_id(0);\n"
+"    if (r < Me) {\n"
+"        size_t base = (size_t)r * (size_t)D;\n"
+"        float acc = 0.0f;\n"
+"        for (int d = 0; d < D; ++d) acc = fma(a[base + d], b[base + d], acc);\n"
+"        dp[(size_t)ids[id_off + r] * (size_t)E + (size_t)e_idx] = acc;\n"
+"    }\n"
+"}\n"
+"__kernel void core_moe_router_bwd(\n"
+"    __global float* restrict drl, __global const float* restrict pr,\n"
+"    __global const float* restrict dp, const int M, const int E)\n"
+"{\n"
+"    int m = get_global_id(0);\n"
+"    if (m >= M) return;\n"
+"    size_t base = (size_t)m * (size_t)E;\n"
+"    float dot = 0.0f;\n"
+"    for (int e = 0; e < E; ++e) dot = fma(pr[base + e], dp[base + e], dot);\n"
+"    for (int e = 0; e < E; ++e) drl[base + e] = pr[base + e] * (dp[base + e] - dot);\n"
 "}\n";
 
 /* ---------------- Persistent VRAM Pool Structures ---------------- */
@@ -412,10 +521,25 @@ typedef struct {
     ama10_cl_mem dg_norm1, dwq, dwk, dwv, dwo;
     ama10_cl_mem dwa, dba, dwb, dbb, dgq_norm, dgk_norm;
     ama10_cl_mem dg_norm2, dw_gate, dw_up, dw_down;
+    ama10_cl_mem dw_router;
+    ama10_cl_mem dw_egate[AMA10_MAX_EXPERTS], dw_eup[AMA10_MAX_EXPERTS], dw_edown[AMA10_MAX_EXPERTS];
     size_t c_dg1, c_dwq, c_dwk, c_dwv, c_dwo;
     size_t c_dwa, c_dba, c_dwb, c_dbb, c_dgqn, c_dgkn;
     size_t c_dg2, c_dwg, c_dwu, c_dwd;
+    size_t c_dwr, c_dweg[AMA10_MAX_EXPERTS], c_dweu[AMA10_MAX_EXPERTS], c_dwed[AMA10_MAX_EXPERTS];
 } GPULayerGrad;
+
+typedef struct {
+    int          E, K, M;
+    int          Me[AMA10_MAX_EXPERTS];
+    int         *h_ids_all;
+    float       *h_ws_all;
+    size_t       ch_ids, ch_ws;
+    ama10_cl_mem d_pr;
+    ama10_cl_mem d_ids_all;
+    ama10_cl_mem d_ws_all;
+    size_t       c_pr, c_ids, c_ws;
+} GPUMoERoute;
 
 typedef struct {
     const void   *cache_key;
@@ -423,6 +547,7 @@ typedef struct {
     int           n_layers;
     ama10_cl_mem *layer_xin;   /* Layer-Checkpointed VRAM core: ONLY [M_total, D] x_in per (r, l)! */
     size_t       *c_layer_xin;
+    GPUMoERoute  *moe_routes;  /* Zero-stall cached routing table per (r, l) */
     GPULayerGrad *grads;
     ama10_cl_mem z_in, x_pre, pre_rstd, coda_rstd, z_out;
     size_t       c_z_in, c_x_pre, c_pre_rstd, c_coda_rstd, c_z_out;
@@ -436,6 +561,8 @@ typedef struct {
 
 typedef struct {
     int             ready;
+    int             accum_zero_entry;
+    int             accum_flush_host;
     AMA10OCLHandle  h;
     ama10_cl_program prog;
     ama10_cl_kernel k_zero, k_add, k_add_in, k_copy, k_sig;
@@ -444,6 +571,7 @@ typedef struct {
     ama10_cl_kernel k_l2_f, k_l2_b, k_rope;
     ama10_cl_kernel k_clef_f, k_clef_b;
     ama10_cl_kernel k_gqa_f, k_gqa_bdq, k_gqa_bdkv;
+    ama10_cl_kernel k_moe_gath, k_moe_gaths, k_moe_scat, k_moe_sm, k_moe_dot, k_moe_rbwd;
 
     /* Single shared layer activation + GDN state workspace (recomputed per layer in backward -> 7x less VRAM!) */
     GPULayerAct  recomp;
@@ -455,16 +583,34 @@ typedef struct {
     ama10_cl_mem s_dh, s_dh_skip, s_dx_pre, s_dinj, s_dge;
     ama10_cl_mem s_dpost, s_dff_act, s_dff_g, s_dff_u, s_dnorm2, s_dmix, s_dnorm1;
     ama10_cl_mem s_dqn, s_dkn, s_dv, s_da, s_db, s_dq, s_dk, s_Dbuf;
+    ama10_cl_mem s_moe_rlog, s_moe_dp, s_moe_x, s_moe_g, s_moe_u, s_moe_a, s_moe_y;
+    ama10_cl_mem s_moe_dy, s_moe_da, s_moe_dg, s_moe_du, s_moe_dx;
     size_t cs_a, cs_b, cs_ffa, cs_qt, cs_kt;
     size_t cs_dh, cs_dhs, cs_dxp, cs_dinj, cs_dge;
     size_t cs_dp, cs_dffa, cs_dffg, cs_dffu, cs_dn2, cs_dmix, cs_dn1;
     size_t cs_dqn, cs_dkn, cs_dv, cs_da, cs_db, cs_dq, cs_dk, cs_Dbuf;
+    size_t cs_mrlog, cs_mdp, cs_mx, cs_mg, cs_mu, cs_ma, cs_my;
+    size_t cs_mdy, cs_mda, cs_mdg, cs_mdu, cs_mdx;
+
+    /* Reusable host staging buffers (eliminates per-step malloc/free churn!) */
+    float  *h_stage;
+    size_t  ch_stage;
+    float  *h_moe_rl;
+    size_t  ch_moe_rl;
+    int    *h_moe_te;
+    float  *h_moe_tw;
+    size_t  ch_moe_tk;
 
     GPUCoreSlot slots[16];
     int         n_slots;
 } GPUCoreEngine;
 
-static GPUCoreEngine g_ce;
+static GPUCoreEngine g_ce = { .accum_zero_entry = 1, .accum_flush_host = 1 };
+
+void ama10_ocl_core_set_accum_flags(int zero_on_entry, int flush_to_host) {
+    g_ce.accum_zero_entry = zero_on_entry ? 1 : 0;
+    g_ce.accum_flush_host = flush_to_host ? 1 : 0;
+}
 
 static void rel_mem(ama10_cl_mem *m) {
     if (*m && g_ce.h.f_ReleaseMemObject) {
@@ -479,15 +625,27 @@ void ama10_ocl_core_shutdown(void) {
         GPUCoreSlot *sl = &g_ce.slots[s];
         for (int i = 0; i < sl->n_act_slots; ++i) {
             rel_mem(&sl->layer_xin[i]);
+            if (sl->moe_routes) {
+                free(sl->moe_routes[i].h_ids_all);
+                free(sl->moe_routes[i].h_ws_all);
+                rel_mem(&sl->moe_routes[i].d_pr);
+                rel_mem(&sl->moe_routes[i].d_ids_all);
+                rel_mem(&sl->moe_routes[i].d_ws_all);
+            }
         }
         free(sl->layer_xin);
         free(sl->c_layer_xin);
+        free(sl->moe_routes);
         for (int l = 0; l < sl->n_layers; ++l) {
             GPULayerGrad *g = &sl->grads[l];
             rel_mem(&g->dg_norm1); rel_mem(&g->dwq); rel_mem(&g->dwk); rel_mem(&g->dwv); rel_mem(&g->dwo);
             rel_mem(&g->dwa); rel_mem(&g->dba); rel_mem(&g->dwb); rel_mem(&g->dbb);
             rel_mem(&g->dgq_norm); rel_mem(&g->dgk_norm);
             rel_mem(&g->dg_norm2); rel_mem(&g->dw_gate); rel_mem(&g->dw_up); rel_mem(&g->dw_down);
+            rel_mem(&g->dw_router);
+            for (int e = 0; e < AMA10_MAX_EXPERTS; ++e) {
+                rel_mem(&g->dw_egate[e]); rel_mem(&g->dw_eup[e]); rel_mem(&g->dw_edown[e]);
+            }
         }
         free(sl->grads);
         rel_mem(&sl->z_in); rel_mem(&sl->x_pre); rel_mem(&sl->pre_rstd);
@@ -517,6 +675,11 @@ void ama10_ocl_core_shutdown(void) {
     rel_mem(&g_ce.s_dff_u); rel_mem(&g_ce.s_dnorm2); rel_mem(&g_ce.s_dmix); rel_mem(&g_ce.s_dnorm1);
     rel_mem(&g_ce.s_dqn); rel_mem(&g_ce.s_dkn); rel_mem(&g_ce.s_dv);
     rel_mem(&g_ce.s_da); rel_mem(&g_ce.s_db); rel_mem(&g_ce.s_dq); rel_mem(&g_ce.s_dk); rel_mem(&g_ce.s_Dbuf);
+    rel_mem(&g_ce.s_moe_rlog); rel_mem(&g_ce.s_moe_dp); rel_mem(&g_ce.s_moe_x);
+    rel_mem(&g_ce.s_moe_g); rel_mem(&g_ce.s_moe_u); rel_mem(&g_ce.s_moe_a); rel_mem(&g_ce.s_moe_y);
+    rel_mem(&g_ce.s_moe_dy); rel_mem(&g_ce.s_moe_da); rel_mem(&g_ce.s_moe_dg);
+    rel_mem(&g_ce.s_moe_du); rel_mem(&g_ce.s_moe_dx);
+    free(g_ce.h_stage); free(g_ce.h_moe_rl); free(g_ce.h_moe_te); free(g_ce.h_moe_tw);
 
     if (g_ce.k_zero)     g_ce.h.f_ReleaseKernel(g_ce.k_zero);
     if (g_ce.k_add)      g_ce.h.f_ReleaseKernel(g_ce.k_add);
@@ -537,24 +700,32 @@ void ama10_ocl_core_shutdown(void) {
     if (g_ce.k_gqa_f)    g_ce.h.f_ReleaseKernel(g_ce.k_gqa_f);
     if (g_ce.k_gqa_bdq)  g_ce.h.f_ReleaseKernel(g_ce.k_gqa_bdq);
     if (g_ce.k_gqa_bdkv) g_ce.h.f_ReleaseKernel(g_ce.k_gqa_bdkv);
+    if (g_ce.k_moe_gath) g_ce.h.f_ReleaseKernel(g_ce.k_moe_gath);
+    if (g_ce.k_moe_gaths)g_ce.h.f_ReleaseKernel(g_ce.k_moe_gaths);
+    if (g_ce.k_moe_scat) g_ce.h.f_ReleaseKernel(g_ce.k_moe_scat);
+    if (g_ce.k_moe_sm)   g_ce.h.f_ReleaseKernel(g_ce.k_moe_sm);
+    if (g_ce.k_moe_dot)  g_ce.h.f_ReleaseKernel(g_ce.k_moe_dot);
+    if (g_ce.k_moe_rbwd) g_ce.h.f_ReleaseKernel(g_ce.k_moe_rbwd);
     if (g_ce.prog)       g_ce.h.f_ReleaseProgram(g_ce.prog);
     memset(&g_ce, 0, sizeof(g_ce));
+    g_ce.accum_zero_entry = 1;
+    g_ce.accum_flush_host = 1;
 }
 
 static int core_engine_init(void) {
     if (g_ce.ready) return 0;
     if (ama10_ocl_get_handle(&g_ce.h) != 0) return -1;
 
-    const char *srcs[5] = {
+    const char *srcs[7] = {
         AMA10_CORE_OCL_K1, AMA10_CORE_OCL_K2, AMA10_CORE_OCL_K3,
-        AMA10_CORE_OCL_K4, AMA10_CORE_OCL_K5
+        AMA10_CORE_OCL_K4, AMA10_CORE_OCL_K4B, AMA10_CORE_OCL_K5, AMA10_CORE_OCL_K6
     };
-    size_t lens[5] = {
+    size_t lens[7] = {
         strlen(AMA10_CORE_OCL_K1), strlen(AMA10_CORE_OCL_K2), strlen(AMA10_CORE_OCL_K3),
-        strlen(AMA10_CORE_OCL_K4), strlen(AMA10_CORE_OCL_K5)
+        strlen(AMA10_CORE_OCL_K4), strlen(AMA10_CORE_OCL_K4B), strlen(AMA10_CORE_OCL_K5), strlen(AMA10_CORE_OCL_K6)
     };
     ama10_cl_int err = 0;
-    g_ce.prog = g_ce.h.f_CreateProgramWithSource(g_ce.h.ctx, 5, srcs, lens, &err);
+    g_ce.prog = g_ce.h.f_CreateProgramWithSource(g_ce.h.ctx, 7, srcs, lens, &err);
     if (err != AMA10_CL_SUCCESS || !g_ce.prog) return -2;
 
     err = g_ce.h.f_BuildProgram(g_ce.prog, 1, &g_ce.h.dev, "-cl-fast-relaxed-math", NULL, NULL);
@@ -584,7 +755,14 @@ static int core_engine_init(void) {
     g_ce.k_gqa_f    = g_ce.h.f_CreateKernel(g_ce.prog, "core_gqa_fwd", &err);
     g_ce.k_gqa_bdq  = g_ce.h.f_CreateKernel(g_ce.prog, "core_gqa_bwd_dq", &err);
     g_ce.k_gqa_bdkv = g_ce.h.f_CreateKernel(g_ce.prog, "core_gqa_bwd_dkv", &err);
-    if (!g_ce.k_zero || !g_ce.k_rms_f || !g_ce.k_gqa_f || !g_ce.k_gqa_bdkv || !g_ce.k_clef_b) return -4;
+    g_ce.k_moe_gath = g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_gather", &err);
+    g_ce.k_moe_gaths= g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_gather_scaled", &err);
+    g_ce.k_moe_scat = g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_scatter_add", &err);
+    g_ce.k_moe_sm   = g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_softmax", &err);
+    g_ce.k_moe_dot  = g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_dot_scatter", &err);
+    g_ce.k_moe_rbwd = g_ce.h.f_CreateKernel(g_ce.prog, "core_moe_router_bwd", &err);
+    if (!g_ce.k_zero || !g_ce.k_rms_f || !g_ce.k_gqa_f || !g_ce.k_gqa_bdkv || !g_ce.k_clef_b ||
+        !g_ce.k_moe_scat || !g_ce.k_moe_sm || !g_ce.k_moe_dot || !g_ce.k_moe_rbwd) return -4;
 
     g_ce.ready = 1;
     return 0;
@@ -596,10 +774,12 @@ static GPUCoreSlot *get_core_slot(const void *cache_key, int n_layers, int R) {
         if (g_ce.slots[i].cache_key == cache_key) {
             GPUCoreSlot *sl = &g_ce.slots[i];
             if (sl->n_act_slots < need_acts) {
-                sl->layer_xin = (ama10_cl_mem *)realloc(sl->layer_xin, (size_t)need_acts * sizeof(ama10_cl_mem));
-                sl->c_layer_xin = (size_t *)realloc(sl->c_layer_xin, (size_t)need_acts * sizeof(size_t));
-                memset(sl->layer_xin + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(ama10_cl_mem));
+                sl->layer_xin   = (ama10_cl_mem *)realloc(sl->layer_xin,   (size_t)need_acts * sizeof(ama10_cl_mem));
+                sl->c_layer_xin = (size_t *)      realloc(sl->c_layer_xin, (size_t)need_acts * sizeof(size_t));
+                sl->moe_routes  = (GPUMoERoute *) realloc(sl->moe_routes,  (size_t)need_acts * sizeof(GPUMoERoute));
+                memset(sl->layer_xin   + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(ama10_cl_mem));
                 memset(sl->c_layer_xin + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(size_t));
+                memset(sl->moe_routes  + sl->n_act_slots, 0, (size_t)(need_acts - sl->n_act_slots) * sizeof(GPUMoERoute));
                 sl->n_act_slots = need_acts;
             }
             if (sl->n_layers < n_layers) {
@@ -616,8 +796,9 @@ static GPUCoreSlot *get_core_slot(const void *cache_key, int n_layers, int R) {
     sl->cache_key = cache_key;
     sl->n_act_slots = need_acts;
     sl->n_layers = n_layers;
-    sl->layer_xin = (ama10_cl_mem *)calloc((size_t)need_acts, sizeof(ama10_cl_mem));
-    sl->c_layer_xin = (size_t *)calloc((size_t)need_acts, sizeof(size_t));
+    sl->layer_xin   = (ama10_cl_mem *)calloc((size_t)need_acts, sizeof(ama10_cl_mem));
+    sl->c_layer_xin = (size_t *)      calloc((size_t)need_acts, sizeof(size_t));
+    sl->moe_routes  = (GPUMoERoute *) calloc((size_t)need_acts, sizeof(GPUMoERoute));
     sl->grads = (GPULayerGrad *)calloc((size_t)n_layers, sizeof(GPULayerGrad));
     return sl;
 }
@@ -625,6 +806,7 @@ static GPUCoreSlot *get_core_slot(const void *cache_key, int n_layers, int R) {
 /* ---------------- Compact Kernel Enqueue Helpers ---------------- */
 
 static size_t g128(int v) { return (size_t)(((v + 127) / 128) * 16); }
+static size_t g64(int v)  { return (size_t)(((v + 63) / 64) * 16); }
 static size_t g256(int n) { return (size_t)(((n + 255) / 256) * 256); }
 
 static void enq_zero(ama10_cl_mem buf, int n) {
@@ -653,43 +835,49 @@ static void enq_add_inplace(ama10_cl_mem dst, ama10_cl_mem src, int n) {
 static void enq_sgemm_nt(ama10_cl_mem X, ama10_cl_mem W, ama10_cl_mem B, ama10_cl_mem Y,
                          int M, int K, int N, int has_bias) {
     ama10_cl_mem b_eff = has_bias ? B : g_ce.h.dummy_bias;
+    int use64 = (((M + 127) / 128) * ((N + 127) / 128) < 32) && g_ce.h.k_fwd64;
+    ama10_cl_kernel kern = use64 ? g_ce.h.k_fwd64 : g_ce.h.k_fwd;
     size_t lws[2] = { 16, 16 };
-    size_t gws[2] = { g128(N), g128(M) };
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 0, sizeof(ama10_cl_mem), &X);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 1, sizeof(ama10_cl_mem), &W);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 2, sizeof(ama10_cl_mem), &b_eff);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 3, sizeof(ama10_cl_mem), &Y);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 4, sizeof(int), &M);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 5, sizeof(int), &K);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 6, sizeof(int), &N);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_fwd, 7, sizeof(int), &has_bias);
-    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_fwd, 2, NULL, gws, lws, 0, NULL, NULL);
+    size_t gws[2] = { use64 ? g64(N) : g128(N), use64 ? g64(M) : g128(M) };
+    g_ce.h.f_SetKernelArg(kern, 0, sizeof(ama10_cl_mem), &X);
+    g_ce.h.f_SetKernelArg(kern, 1, sizeof(ama10_cl_mem), &W);
+    g_ce.h.f_SetKernelArg(kern, 2, sizeof(ama10_cl_mem), &b_eff);
+    g_ce.h.f_SetKernelArg(kern, 3, sizeof(ama10_cl_mem), &Y);
+    g_ce.h.f_SetKernelArg(kern, 4, sizeof(int), &M);
+    g_ce.h.f_SetKernelArg(kern, 5, sizeof(int), &K);
+    g_ce.h.f_SetKernelArg(kern, 6, sizeof(int), &N);
+    g_ce.h.f_SetKernelArg(kern, 7, sizeof(int), &has_bias);
+    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
     ama10_ocl_add_stats_raw(1, 2.0 * (double)M * (double)K * (double)N);
 }
 
 static void enq_sgemm_nn(ama10_cl_mem dY, ama10_cl_mem W, ama10_cl_mem dX, int M, int N, int K) {
+    int use64 = (((M + 127) / 128) * ((K + 127) / 128) < 32) && g_ce.h.k_bwd_dx64;
+    ama10_cl_kernel kern = use64 ? g_ce.h.k_bwd_dx64 : g_ce.h.k_bwd_dx;
     size_t lws[2] = { 16, 16 };
-    size_t gws[2] = { g128(K), g128(M) };
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 0, sizeof(ama10_cl_mem), &dY);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 1, sizeof(ama10_cl_mem), &W);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 2, sizeof(ama10_cl_mem), &dX);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 3, sizeof(int), &M);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 4, sizeof(int), &N);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dx, 5, sizeof(int), &K);
-    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_bwd_dx, 2, NULL, gws, lws, 0, NULL, NULL);
+    size_t gws[2] = { use64 ? g64(K) : g128(K), use64 ? g64(M) : g128(M) };
+    g_ce.h.f_SetKernelArg(kern, 0, sizeof(ama10_cl_mem), &dY);
+    g_ce.h.f_SetKernelArg(kern, 1, sizeof(ama10_cl_mem), &W);
+    g_ce.h.f_SetKernelArg(kern, 2, sizeof(ama10_cl_mem), &dX);
+    g_ce.h.f_SetKernelArg(kern, 3, sizeof(int), &M);
+    g_ce.h.f_SetKernelArg(kern, 4, sizeof(int), &N);
+    g_ce.h.f_SetKernelArg(kern, 5, sizeof(int), &K);
+    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
     ama10_ocl_add_stats_raw(1, 2.0 * (double)M * (double)N * (double)K);
 }
 
 static void enq_sgemm_tn(ama10_cl_mem dY, ama10_cl_mem X, ama10_cl_mem dW, int M, int N, int K) {
+    int use64 = (((N + 127) / 128) * ((K + 127) / 128) < 32) && g_ce.h.k_bwd_dw64;
+    ama10_cl_kernel kern = use64 ? g_ce.h.k_bwd_dw64 : g_ce.h.k_bwd_dw;
     size_t lws[2] = { 16, 16 };
-    size_t gws[2] = { g128(K), g128(N) };
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 0, sizeof(ama10_cl_mem), &dY);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 1, sizeof(ama10_cl_mem), &X);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 2, sizeof(ama10_cl_mem), &dW);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 3, sizeof(int), &M);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 4, sizeof(int), &N);
-    g_ce.h.f_SetKernelArg(g_ce.h.k_bwd_dw, 5, sizeof(int), &K);
-    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_bwd_dw, 2, NULL, gws, lws, 0, NULL, NULL);
+    size_t gws[2] = { use64 ? g64(K) : g128(K), use64 ? g64(N) : g128(N) };
+    g_ce.h.f_SetKernelArg(kern, 0, sizeof(ama10_cl_mem), &dY);
+    g_ce.h.f_SetKernelArg(kern, 1, sizeof(ama10_cl_mem), &X);
+    g_ce.h.f_SetKernelArg(kern, 2, sizeof(ama10_cl_mem), &dW);
+    g_ce.h.f_SetKernelArg(kern, 3, sizeof(int), &M);
+    g_ce.h.f_SetKernelArg(kern, 4, sizeof(int), &N);
+    g_ce.h.f_SetKernelArg(kern, 5, sizeof(int), &K);
+    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
     ama10_ocl_add_stats_raw(1, 2.0 * (double)M * (double)N * (double)K);
 }
 
@@ -746,10 +934,14 @@ static void enq_rope(ama10_cl_mem x, ama10_cl_mem seq_t, int M_total, int H, int
 }
 
 static void enq_read_add(ama10_cl_mem dev_buf, float *host_dst, size_t count) {
-    float *tmp = (float *)malloc(count * sizeof(float));
-    g_ce.h.f_EnqueueReadBuffer(g_ce.h.queue, dev_buf, AMA10_CL_TRUE, 0, count * sizeof(float), tmp, 0, NULL, NULL);
-    for (size_t i = 0; i < count; ++i) host_dst[i] += tmp[i];
-    free(tmp);
+    if (g_ce.ch_stage < count) {
+        free(g_ce.h_stage);
+        g_ce.h_stage = (float *)malloc(count * sizeof(float));
+        g_ce.ch_stage = count;
+    }
+    g_ce.h.f_EnqueueReadBuffer(g_ce.h.queue, dev_buf, AMA10_CL_TRUE, 0, count * sizeof(float), g_ce.h_stage, 0, NULL, NULL);
+    const float *src = g_ce.h_stage;
+    for (size_t i = 0; i < count; ++i) host_dst[i] += src[i];
 }
 
 static void enq_l2norm_fwd(ama10_cl_mem out, ama10_cl_mem invn, ama10_cl_mem x, int N_rows, int hd) {
@@ -811,7 +1003,7 @@ static void enq_bias_bwd(ama10_cl_mem db, ama10_cl_mem dy, int M, int H) {
 }
 
 /* Shared single-layer forward executor (used in both forward and backward recompute for 7x less VRAM!) */
-static int run_gpu_layer_forward(const AMA10Layer *ly, const GPUCoreSlot *sl,
+static int run_gpu_layer_forward(const AMA10Layer *ly, GPUCoreSlot *sl, int act_slot_idx,
                                  ama10_cl_mem x_in_src, ama10_cl_mem cur_out,
                                  int B, int M_total, int H, int KVH, int hd, int D, int d_ff,
                                  float gqa_scale) {
@@ -888,6 +1080,7 @@ static int run_gpu_layer_forward(const AMA10Layer *ly, const GPUCoreSlot *sl,
         enq_sigmoid(a->a_sig, M_total * H);
         enq_sigmoid(a->b_sig, M_total * H);
 
+        int save_states = (cur_out == NULL) ? 1 : 0;
         size_t slm_bytes = (size_t)hd * (size_t)(hd + 1) * sizeof(float);
         g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  0, sizeof(ama10_cl_mem), &a->q_norm);
         g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd,  1, sizeof(ama10_cl_mem), &a->k_norm);
@@ -902,6 +1095,7 @@ static int run_gpu_layer_forward(const AMA10Layer *ly, const GPUCoreSlot *sl,
         g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 10, slm_bytes, NULL);
         g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 11, sizeof(int), &H);
         g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 12, sizeof(int), &hd);
+        g_ce.h.f_SetKernelArg(g_ce.h.k_gdn_fwd, 13, sizeof(int), &save_states);
         size_t lws_g = (size_t)hd, gws_g = (size_t)B * (size_t)H * (size_t)hd;
         g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.h.k_gdn_fwd, 1, NULL, &gws_g, &lws_g, 0, NULL, NULL);
         ama10_ocl_add_stats_raw(1, 6.0 * (double)M_total * (double)H * (double)hd * (double)hd);
@@ -944,6 +1138,127 @@ static int run_gpu_layer_forward(const AMA10Layer *ly, const GPUCoreSlot *sl,
         enq_swiglu_fwd(g_ce.s_ff_act, a->ff_gate, a->ff_up, (int)MFF);
         enq_sgemm_nt(g_ce.s_ff_act, w_d, NULL, cur_out, M_total, d_ff, D, 0);
         enq_add_inplace(cur_out, a->post_mix, md_i);
+
+        /* Optional Shared + Top-K Routed Concept-MoE GPU Forward (Zero-Stall Cached Routing!) */
+        if (ly->n_experts > 0) {
+            int E = ly->n_experts, K = ly->moe_top_k, Eff = ly->moe_d_ff;
+            GPUMoERoute *rt = &sl->moe_routes[act_slot_idx];
+            size_t n_ME  = (size_t)M_total * (size_t)E;
+            size_t n_MK  = (size_t)M_total * (size_t)K;
+            size_t sz_ME = n_ME * sizeof(float);
+            size_t sz_Mx = (size_t)M_total * (size_t)D * sizeof(float);
+            size_t sz_Mf = (size_t)M_total * (size_t)Eff * sizeof(float);
+            size_t sz_Ei = n_ME * sizeof(int);
+            size_t sz_Ew = n_ME * sizeof(float);
+            if (ama10_ocl_ensure_buf_raw(&g_ce.s_moe_rlog, &g_ce.cs_mrlog, sz_ME) != 0 ||
+                ama10_ocl_ensure_buf_raw(&g_ce.s_moe_x,    &g_ce.cs_mx,    sz_Mx) != 0 ||
+                ama10_ocl_ensure_buf_raw(&g_ce.s_moe_g,    &g_ce.cs_mg,    sz_Mf) != 0 ||
+                ama10_ocl_ensure_buf_raw(&g_ce.s_moe_u,    &g_ce.cs_mu,    sz_Mf) != 0 ||
+                ama10_ocl_ensure_buf_raw(&g_ce.s_moe_a,    &g_ce.cs_ma,    sz_Mf) != 0 ||
+                ama10_ocl_ensure_buf_raw(&g_ce.s_moe_y,    &g_ce.cs_my,    sz_Mx) != 0 ||
+                ama10_ocl_ensure_buf_raw(&rt->d_pr,        &rt->c_pr,      sz_ME) != 0 ||
+                ama10_ocl_ensure_buf_raw(&rt->d_ids_all,   &rt->c_ids,     sz_Ei) != 0 ||
+                ama10_ocl_ensure_buf_raw(&rt->d_ws_all,    &rt->c_ws,      sz_Ew) != 0) {
+                return -2;
+            }
+            if (g_ce.ch_moe_rl < n_ME) {
+                free(g_ce.h_moe_rl);
+                g_ce.h_moe_rl = (float *)malloc(sz_ME);
+                g_ce.ch_moe_rl = n_ME;
+            }
+            if (g_ce.ch_moe_tk < n_MK) {
+                free(g_ce.h_moe_te); free(g_ce.h_moe_tw);
+                g_ce.h_moe_te = (int *)malloc(n_MK * sizeof(int));
+                g_ce.h_moe_tw = (float *)malloc(n_MK * sizeof(float));
+                g_ce.ch_moe_tk = n_MK;
+            }
+            if (rt->ch_ids < n_ME) {
+                free(rt->h_ids_all);
+                rt->h_ids_all = (int *)malloc(sz_Ei);
+                rt->ch_ids = n_ME;
+            }
+            if (rt->ch_ws < n_ME) {
+                free(rt->h_ws_all);
+                rt->h_ws_all = (float *)malloc(sz_Ew);
+                rt->ch_ws = n_ME;
+            }
+            rt->E = E; rt->K = K; rt->M = M_total;
+
+            ama10_cl_mem w_rt = ama10_ocl_get_weight_raw(ly->w_router, (size_t)E * (size_t)D * sizeof(float));
+            enq_sgemm_nt(a->norm2, w_rt, NULL, g_ce.s_moe_rlog, M_total, D, E, 0);
+
+            /* Compute exact softmax probabilities in VRAM (retained for zero-recompute backward!) */
+            size_t lws_sm = 256, gws_sm = g256(M_total);
+            g_ce.h.f_SetKernelArg(g_ce.k_moe_sm, 0, sizeof(ama10_cl_mem), &rt->d_pr);
+            g_ce.h.f_SetKernelArg(g_ce.k_moe_sm, 1, sizeof(ama10_cl_mem), &g_ce.s_moe_rlog);
+            g_ce.h.f_SetKernelArg(g_ce.k_moe_sm, 2, sizeof(int), &M_total);
+            g_ce.h.f_SetKernelArg(g_ce.k_moe_sm, 3, sizeof(int), &E);
+            g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_sm, 1, NULL, &gws_sm, &lws_sm, 0, NULL, NULL);
+
+            /* Single compact read of router probs [M, E] -> build all E expert slices in 1 pass */
+            float *h_rl = g_ce.h_moe_rl;
+            int   *h_te = g_ce.h_moe_te;
+            float *h_tw = g_ce.h_moe_tw;
+            g_ce.h.f_EnqueueReadBuffer(g_ce.h.queue, rt->d_pr, AMA10_CL_TRUE, 0, sz_ME, h_rl, 0, NULL, NULL);
+
+            for (int e = 0; e < E; ++e) rt->Me[e] = 0;
+            for (int m = 0; m < M_total; ++m) {
+                const float *rl = h_rl + (size_t)m * E;
+                for (int k = 0; k < K; ++k) {
+                    int best = -1; float bv = -1e30f;
+                    for (int e = 0; e < E; ++e) {
+                        int used = 0;
+                        for (int j = 0; j < k; ++j) if (h_te[(size_t)m * K + j] == e) used = 1;
+                        if (!used && rl[e] > bv) { bv = rl[e]; best = e; }
+                    }
+                    h_te[(size_t)m * K + k] = best;
+                    h_tw[(size_t)m * K + k] = bv;
+                }
+                for (int k = 0; k < K; ++k) {
+                    int e = h_te[(size_t)m * K + k];
+                    int pos = rt->Me[e]++;
+                    rt->h_ids_all[(size_t)e * M_total + pos] = m;
+                    rt->h_ws_all [(size_t)e * M_total + pos] = h_tw[(size_t)m * K + k];
+                }
+            }
+            /* Upload ALL experts' index & weight tables asynchronously ONCE from persistent slot buffers (0 stalls!) */
+            g_ce.h.f_EnqueueWriteBuffer(g_ce.h.queue, rt->d_ids_all, AMA10_CL_FALSE, 0, sz_Ei, rt->h_ids_all, 0, NULL, NULL);
+            g_ce.h.f_EnqueueWriteBuffer(g_ce.h.queue, rt->d_ws_all,  AMA10_CL_FALSE, 0, sz_Ew, rt->h_ws_all,  0, NULL, NULL);
+
+            size_t sz_EDF = (size_t)Eff * (size_t)D * sizeof(float);
+            for (int e = 0; e < E; ++e) {
+                int Me = rt->Me[e];
+                if (Me == 0) continue;
+                int id_off = e * M_total;
+                size_t lws = 256, gws = g256(Me * D);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_x);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 1, sizeof(ama10_cl_mem), &a->norm2);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 3, sizeof(int), &id_off);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 4, sizeof(int), &Me);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 5, sizeof(int), &D);
+                g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_gath, 1, NULL, &gws, &lws, 0, NULL, NULL);
+
+                ama10_cl_mem weg = ama10_ocl_get_weight_raw(ly->w_egate[e], sz_EDF);
+                ama10_cl_mem weu = ama10_ocl_get_weight_raw(ly->w_eup[e],   sz_EDF);
+                ama10_cl_mem wed = ama10_ocl_get_weight_raw(ly->w_edown[e], sz_EDF);
+                enq_sgemm_nt(g_ce.s_moe_x, weg, NULL, g_ce.s_moe_g, Me, D, Eff, 0);
+                enq_sgemm_nt(g_ce.s_moe_x, weu, NULL, g_ce.s_moe_u, Me, D, Eff, 0);
+                enq_swiglu_fwd(g_ce.s_moe_a, g_ce.s_moe_g, g_ce.s_moe_u, Me * Eff);
+                enq_sgemm_nt(g_ce.s_moe_a, wed, NULL, g_ce.s_moe_y, Me, Eff, D, 0);
+
+                int use_w = 1;
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 0, sizeof(ama10_cl_mem), &cur_out);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 1, sizeof(ama10_cl_mem), &g_ce.s_moe_y);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 3, sizeof(ama10_cl_mem), &rt->d_ws_all);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 4, sizeof(int), &id_off);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 5, sizeof(int), &use_w);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 6, sizeof(int), &Me);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 7, sizeof(int), &D);
+                g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_scat, 1, NULL, &gws, &lws, 0, NULL, NULL);
+            }
+        }
     }
     return 0;
 }
@@ -1068,7 +1383,7 @@ int ama10_ocl_core_forward_batched(const AMA10Core *core, AMA10CoreCache *cache,
                 free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
             }
             enq_copy(sl->layer_xin[idx], cur_in, md_i);
-            if (run_gpu_layer_forward(&core->layers[l], sl, sl->layer_xin[idx], cur_out,
+            if (run_gpu_layer_forward(&core->layers[l], sl, idx, sl->layer_xin[idx], cur_out,
                                       B, M_total, H, KVH, hd, D, d_ff, gqa_scale) != 0) {
                 free(h_seq_b); free(h_seq_t); ama10_ocl_unlock_raw(); return -2;
             }
@@ -1151,10 +1466,13 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
         ama10_ocl_unlock_raw(); return -2;
     }
 
-    /* Zero per-layer VRAM gradient accumulators once across all R loops */
-    enq_zero(sl->dg_pre,  D);
-    enq_zero(sl->dg_inj,  D);
-    enq_zero(sl->dg_coda, D);
+    /* Zero per-layer VRAM gradient accumulators ONLY on first micro-batch of accum window */
+    int zero_grads = g_ce.accum_zero_entry;
+    if (zero_grads) {
+        enq_zero(sl->dg_pre,  D);
+        enq_zero(sl->dg_inj,  D);
+        enq_zero(sl->dg_coda, D);
+    }
     for (int l = 0; l < core->n_layers; ++l) {
         const AMA10Layer *ly = &core->layers[l];
         GPULayerGrad *gr = &sl->grads[l];
@@ -1171,15 +1489,17 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
             ama10_ocl_ensure_buf_raw(&gr->dw_down,  &gr->c_dwd, sz_DF) != 0) {
             ama10_ocl_unlock_raw(); return -2;
         }
-        enq_zero(gr->dg_norm1, D);
-        enq_zero(gr->dwq, D * D);
-        enq_zero(gr->dwk, (is_gdn ? D : kv_dim) * D);
-        enq_zero(gr->dwv, (is_gdn ? D : kv_dim) * D);
-        enq_zero(gr->dwo, D * D);
-        enq_zero(gr->dg_norm2, D);
-        enq_zero(gr->dw_gate, d_ff * D);
-        enq_zero(gr->dw_up,   d_ff * D);
-        enq_zero(gr->dw_down, D * d_ff);
+        if (zero_grads) {
+            enq_zero(gr->dg_norm1, D);
+            enq_zero(gr->dwq, D * D);
+            enq_zero(gr->dwk, (is_gdn ? D : kv_dim) * D);
+            enq_zero(gr->dwv, (is_gdn ? D : kv_dim) * D);
+            enq_zero(gr->dwo, D * D);
+            enq_zero(gr->dg_norm2, D);
+            enq_zero(gr->dw_gate, d_ff * D);
+            enq_zero(gr->dw_up,   d_ff * D);
+            enq_zero(gr->dw_down, D * d_ff);
+        }
         if (is_gdn) {
             if (ama10_ocl_ensure_buf_raw(&gr->dwa, &gr->c_dwa, sz_HD) != 0 ||
                 ama10_ocl_ensure_buf_raw(&gr->dba, &gr->c_dba, sz_H)  != 0 ||
@@ -1187,15 +1507,40 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
                 ama10_ocl_ensure_buf_raw(&gr->dbb, &gr->c_dbb, sz_H)  != 0) {
                 ama10_ocl_unlock_raw(); return -2;
             }
-            enq_zero(gr->dwa, H * D); enq_zero(gr->dba, H);
-            enq_zero(gr->dwb, H * D); enq_zero(gr->dbb, H);
+            if (zero_grads) {
+                enq_zero(gr->dwa, H * D); enq_zero(gr->dba, H);
+                enq_zero(gr->dwb, H * D); enq_zero(gr->dbb, H);
+            }
         } else {
             if (ama10_ocl_ensure_buf_raw(&gr->dgq_norm, &gr->c_dgqn, sz_hd) != 0 ||
                 ama10_ocl_ensure_buf_raw(&gr->dgk_norm, &gr->c_dgkn, sz_hd) != 0) {
                 ama10_ocl_unlock_raw(); return -2;
             }
-            enq_zero(gr->dgq_norm, hd);
-            enq_zero(gr->dgk_norm, hd);
+            if (zero_grads) {
+                enq_zero(gr->dgq_norm, hd);
+                enq_zero(gr->dgk_norm, hd);
+            }
+        }
+        if (ly->n_experts > 0) {
+            int E = ly->n_experts, Eff = ly->moe_d_ff;
+            size_t sz_ED  = (size_t)E * (size_t)D * sizeof(float);
+            size_t sz_EDF = (size_t)Eff * (size_t)D * sizeof(float);
+            if (ama10_ocl_ensure_buf_raw(&gr->dw_router, &gr->c_dwr, sz_ED) != 0) {
+                ama10_ocl_unlock_raw(); return -2;
+            }
+            if (zero_grads) enq_zero(gr->dw_router, E * D);
+            for (int e = 0; e < E; ++e) {
+                if (ama10_ocl_ensure_buf_raw(&gr->dw_egate[e], &gr->c_dweg[e], sz_EDF) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&gr->dw_eup[e],   &gr->c_dweu[e], sz_EDF) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&gr->dw_edown[e], &gr->c_dwed[e], sz_EDF) != 0) {
+                    ama10_ocl_unlock_raw(); return -2;
+                }
+                if (zero_grads) {
+                    enq_zero(gr->dw_egate[e], Eff * D);
+                    enq_zero(gr->dw_eup[e],   Eff * D);
+                    enq_zero(gr->dw_edown[e], D * Eff);
+                }
+            }
         }
     }
 
@@ -1223,8 +1568,9 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
 
         for (int l = core->n_layers - 1; l >= 0; --l) {
             const AMA10Layer *ly = &core->layers[l];
-            ama10_cl_mem x_in_src = sl->layer_xin[r * core->n_layers + l];
-            if (run_gpu_layer_forward(ly, sl, x_in_src, NULL,
+            int act_idx = r * core->n_layers + l;
+            ama10_cl_mem x_in_src = sl->layer_xin[act_idx];
+            if (run_gpu_layer_forward(ly, sl, act_idx, x_in_src, NULL,
                                       B, M_total, H, KVH, hd, D, d_ff, gqa_scale) != 0) {
                 free(h_dge); ama10_ocl_unlock_raw(); return -2;
             }
@@ -1255,6 +1601,120 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
             enq_sgemm_tn(g_ce.s_dff_g, a->norm2, gr->dw_gate, M_total, d_ff, D);
             enq_sgemm_nn(g_ce.s_dff_u, w_u, g_ce.s_dnorm2, M_total, d_ff, D);
             enq_sgemm_tn(g_ce.s_dff_u, a->norm2, gr->dw_up,   M_total, d_ff, D);
+
+            /* Optional Shared + Top-K Routed Concept-MoE GPU Backward (100% VRAM-Resident, ZERO PCIe Stalls!) */
+            if (ly->n_experts > 0) {
+                int E = ly->n_experts, Eff = ly->moe_d_ff;
+                const GPUMoERoute *rt = &sl->moe_routes[act_idx];
+                size_t sz_ME  = (size_t)M_total * (size_t)E * sizeof(float);
+                size_t sz_Mx  = (size_t)M_total * (size_t)D * sizeof(float);
+                size_t sz_Mf  = (size_t)M_total * (size_t)Eff * sizeof(float);
+                size_t sz_EDF = (size_t)Eff * (size_t)D * sizeof(float);
+                if (ama10_ocl_ensure_buf_raw(&g_ce.s_moe_rlog, &g_ce.cs_mrlog, sz_ME) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_dp,   &g_ce.cs_mdp,   sz_ME) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_x,    &g_ce.cs_mx,    sz_Mx) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_g,    &g_ce.cs_mg,    sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_u,    &g_ce.cs_mu,    sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_a,    &g_ce.cs_ma,    sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_y,    &g_ce.cs_my,    sz_Mx) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_dy,   &g_ce.cs_mdy,   sz_Mx) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_da,   &g_ce.cs_mda,   sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_dg,   &g_ce.cs_mdg,   sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_du,   &g_ce.cs_mdu,   sz_Mf) != 0 ||
+                    ama10_ocl_ensure_buf_raw(&g_ce.s_moe_dx,   &g_ce.cs_mdx,   sz_Mx) != 0) {
+                    free(h_dge); ama10_ocl_unlock_raw(); return -2;
+                }
+                ama10_cl_mem w_rt = ama10_ocl_get_weight_raw(ly->w_router, (size_t)E * (size_t)D * sizeof(float));
+                enq_zero(g_ce.s_moe_dp, M_total * E);
+
+                for (int e = 0; e < E; ++e) {
+                    int Me = rt->Me[e];
+                    if (Me == 0) continue;
+                    int id_off = e * M_total;
+                    size_t lws = 256, gws = g256(Me * D);
+
+                    /* Gather x_e and recompute expert forward (reusing cached d_ids_all!) */
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_x);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 1, sizeof(ama10_cl_mem), &a->norm2);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 3, sizeof(int), &id_off);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 4, sizeof(int), &Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 5, sizeof(int), &D);
+                    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_gath, 1, NULL, &gws, &lws, 0, NULL, NULL);
+
+                    ama10_cl_mem weg = ama10_ocl_get_weight_raw(ly->w_egate[e], sz_EDF);
+                    ama10_cl_mem weu = ama10_ocl_get_weight_raw(ly->w_eup[e],   sz_EDF);
+                    ama10_cl_mem wed = ama10_ocl_get_weight_raw(ly->w_edown[e], sz_EDF);
+                    enq_sgemm_nt(g_ce.s_moe_x, weg, NULL, g_ce.s_moe_g, Me, D, Eff, 0);
+                    enq_sgemm_nt(g_ce.s_moe_x, weu, NULL, g_ce.s_moe_u, Me, D, Eff, 0);
+                    enq_swiglu_fwd(g_ce.s_moe_a, g_ce.s_moe_g, g_ce.s_moe_u, Me * Eff);
+                    enq_sgemm_nt(g_ce.s_moe_a, wed, NULL, g_ce.s_moe_y, Me, Eff, D, 0);
+
+                    /* Gather unscaled dy_e -> scatter dp[m, e] = dot(dy_e, y_e) directly in VRAM! */
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_dy);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 1, sizeof(ama10_cl_mem), &cur_dy);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 3, sizeof(int), &id_off);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 4, sizeof(int), &Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gath, 5, sizeof(int), &D);
+                    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_gath, 1, NULL, &gws, &lws, 0, NULL, NULL);
+
+                    size_t gws_dot = g256(Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_dp);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 1, sizeof(ama10_cl_mem), &g_ce.s_moe_dy);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 2, sizeof(ama10_cl_mem), &g_ce.s_moe_y);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 3, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 4, sizeof(int), &id_off);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 5, sizeof(int), &Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 6, sizeof(int), &D);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 7, sizeof(int), &E);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_dot, 8, sizeof(int), &e);
+                    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_dot, 1, NULL, &gws_dot, &lws, 0, NULL, NULL);
+
+                    /* Scaled sdy_e = w_e * dy_e -> expert SwiGLU backward */
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_dy);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 1, sizeof(ama10_cl_mem), &cur_dy);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 3, sizeof(ama10_cl_mem), &rt->d_ws_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 4, sizeof(int), &id_off);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 5, sizeof(int), &Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_gaths, 6, sizeof(int), &D);
+                    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_gaths, 1, NULL, &gws, &lws, 0, NULL, NULL);
+
+                    enq_zero(g_ce.s_moe_da, Me * Eff);
+                    enq_sgemm_nn(g_ce.s_moe_dy, wed, g_ce.s_moe_da, Me, D, Eff);
+                    enq_sgemm_tn(g_ce.s_moe_dy, g_ce.s_moe_a, gr->dw_edown[e], Me, D, Eff);
+                    enq_swiglu_bwd(g_ce.s_moe_dg, g_ce.s_moe_du, g_ce.s_moe_da, g_ce.s_moe_g, g_ce.s_moe_u, Me * Eff);
+                    enq_zero(g_ce.s_moe_dx, Me * D);
+                    enq_sgemm_nn(g_ce.s_moe_dg, weg, g_ce.s_moe_dx, Me, Eff, D);
+                    enq_sgemm_tn(g_ce.s_moe_dg, g_ce.s_moe_x, gr->dw_egate[e], Me, Eff, D);
+                    enq_sgemm_nn(g_ce.s_moe_du, weu, g_ce.s_moe_dx, Me, Eff, D);
+                    enq_sgemm_tn(g_ce.s_moe_du, g_ce.s_moe_x, gr->dw_eup[e],   Me, Eff, D);
+
+                    int use_w0 = 0;
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 0, sizeof(ama10_cl_mem), &g_ce.s_dnorm2);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 1, sizeof(ama10_cl_mem), &g_ce.s_moe_dx);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 2, sizeof(ama10_cl_mem), &rt->d_ids_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 3, sizeof(ama10_cl_mem), &rt->d_ws_all);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 4, sizeof(int), &id_off);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 5, sizeof(int), &use_w0);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 6, sizeof(int), &Me);
+                    g_ce.h.f_SetKernelArg(g_ce.k_moe_scat, 7, sizeof(int), &D);
+                    g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_scat, 1, NULL, &gws, &lws, 0, NULL, NULL);
+                }
+
+                /* Router softmax backward 100% in VRAM -> zero host transfer! */
+                size_t lws_rb = 256, gws_rb = g256(M_total);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_rbwd, 0, sizeof(ama10_cl_mem), &g_ce.s_moe_rlog);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_rbwd, 1, sizeof(ama10_cl_mem), &rt->d_pr);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_rbwd, 2, sizeof(ama10_cl_mem), &g_ce.s_moe_dp);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_rbwd, 3, sizeof(int), &M_total);
+                g_ce.h.f_SetKernelArg(g_ce.k_moe_rbwd, 4, sizeof(int), &E);
+                g_ce.h.f_EnqueueNDRangeKernel(g_ce.h.queue, g_ce.k_moe_rbwd, 1, NULL, &gws_rb, &lws_rb, 0, NULL, NULL);
+                enq_sgemm_nn(g_ce.s_moe_rlog, w_rt, g_ce.s_dnorm2, M_total, E, D);
+                enq_sgemm_tn(g_ce.s_moe_rlog, a->norm2, gr->dw_router, M_total, E, D);
+            }
+
             enq_rmsnorm_bwd(g_ce.s_dpost, gr->dg_norm2, g_ce.s_dnorm2, a->post_mix, w_gn2, a->rstd2, M_total, D, 1);
 
             /* Mixer output projection backward */
@@ -1399,33 +1859,44 @@ int ama10_ocl_core_backward_batched(const AMA10Core *core, const AMA10CoreCache 
     enq_add_inplace(g_ce.s_dx_pre, g_ce.s_dh, md_i);
     enq_rmsnorm_bwd(g_ce.s_buf_b, sl->dg_pre, g_ce.s_dx_pre, sl->z_in, w_gpre, sl->pre_rstd, M_total, D, 0);
 
-    /* Read back dz_in and accumulated parameter gradients ONCE per Core call! */
+    /* Read back dz_in always; flush accumulated VRAM parameter gradients ONLY on final accum micro-batch! */
     g_ce.h.f_EnqueueReadBuffer(g_ce.h.queue, g_ce.s_buf_b, AMA10_CL_TRUE, 0, sz_MD, dz_in, 0, NULL, NULL);
-    enq_read_add(sl->dg_pre,  core->dg_prelude, (size_t)D);
-    enq_read_add(sl->dg_inj,  core->dg_inj,     (size_t)D);
-    enq_read_add(sl->dg_coda, core->dg_coda,    (size_t)D);
-    for (int l = 0; l < core->n_layers; ++l) {
-        const AMA10Layer *ly = &core->layers[l];
-        GPULayerGrad *gr = &sl->grads[l];
-        int is_gdn = (ly->type == AMA10_LAYER_GDN);
-        size_t kw_n = (size_t)(is_gdn ? D : kv_dim) * (size_t)D;
-        enq_read_add(gr->dg_norm1, ly->dg_norm1, (size_t)D);
-        enq_read_add(gr->dwq,      ly->dwq,      (size_t)D * (size_t)D);
-        enq_read_add(gr->dwk,      ly->dwk,      kw_n);
-        enq_read_add(gr->dwv,      ly->dwv,      kw_n);
-        enq_read_add(gr->dwo,      ly->dwo,      (size_t)D * (size_t)D);
-        enq_read_add(gr->dg_norm2, ly->dg_norm2, (size_t)D);
-        enq_read_add(gr->dw_gate,  ly->dw_gate,  (size_t)d_ff * (size_t)D);
-        enq_read_add(gr->dw_up,    ly->dw_up,    (size_t)d_ff * (size_t)D);
-        enq_read_add(gr->dw_down,  ly->dw_down,  (size_t)D * (size_t)d_ff);
-        if (is_gdn) {
-            enq_read_add(gr->dwa, ly->dwa, (size_t)H * (size_t)D);
-            enq_read_add(gr->dba, ly->dba, (size_t)H);
-            enq_read_add(gr->dwb, ly->dwb, (size_t)H * (size_t)D);
-            enq_read_add(gr->dbb, ly->dbb, (size_t)H);
-        } else {
-            enq_read_add(gr->dgq_norm, ly->dgq_norm, (size_t)hd);
-            enq_read_add(gr->dgk_norm, ly->dgk_norm, (size_t)hd);
+    if (g_ce.accum_flush_host) {
+        enq_read_add(sl->dg_pre,  core->dg_prelude, (size_t)D);
+        enq_read_add(sl->dg_inj,  core->dg_inj,     (size_t)D);
+        enq_read_add(sl->dg_coda, core->dg_coda,    (size_t)D);
+        for (int l = 0; l < core->n_layers; ++l) {
+            const AMA10Layer *ly = &core->layers[l];
+            GPULayerGrad *gr = &sl->grads[l];
+            int is_gdn = (ly->type == AMA10_LAYER_GDN);
+            size_t kw_n = (size_t)(is_gdn ? D : kv_dim) * (size_t)D;
+            enq_read_add(gr->dg_norm1, ly->dg_norm1, (size_t)D);
+            enq_read_add(gr->dwq,      ly->dwq,      (size_t)D * (size_t)D);
+            enq_read_add(gr->dwk,      ly->dwk,      kw_n);
+            enq_read_add(gr->dwv,      ly->dwv,      kw_n);
+            enq_read_add(gr->dwo,      ly->dwo,      (size_t)D * (size_t)D);
+            enq_read_add(gr->dg_norm2, ly->dg_norm2, (size_t)D);
+            enq_read_add(gr->dw_gate,  ly->dw_gate,  (size_t)d_ff * (size_t)D);
+            enq_read_add(gr->dw_up,    ly->dw_up,    (size_t)d_ff * (size_t)D);
+            enq_read_add(gr->dw_down,  ly->dw_down,  (size_t)D * (size_t)d_ff);
+            if (is_gdn) {
+                enq_read_add(gr->dwa, ly->dwa, (size_t)H * (size_t)D);
+                enq_read_add(gr->dba, ly->dba, (size_t)H);
+                enq_read_add(gr->dwb, ly->dwb, (size_t)H * (size_t)D);
+                enq_read_add(gr->dbb, ly->dbb, (size_t)H);
+            } else {
+                enq_read_add(gr->dgq_norm, ly->dgq_norm, (size_t)hd);
+                enq_read_add(gr->dgk_norm, ly->dgk_norm, (size_t)hd);
+            }
+            if (ly->n_experts > 0) {
+                int E = ly->n_experts, Eff = ly->moe_d_ff;
+                enq_read_add(gr->dw_router, ly->dw_router, (size_t)E * (size_t)D);
+                for (int e = 0; e < E; ++e) {
+                    enq_read_add(gr->dw_egate[e], ly->dw_egate[e], (size_t)Eff * (size_t)D);
+                    enq_read_add(gr->dw_eup[e],   ly->dw_eup[e],   (size_t)Eff * (size_t)D);
+                    enq_read_add(gr->dw_edown[e], ly->dw_edown[e], (size_t)D * (size_t)Eff);
+                }
+            }
         }
     }
 

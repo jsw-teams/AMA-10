@@ -52,6 +52,9 @@ typedef struct {
     ama10_cl_kernel                   k_fwd;
     ama10_cl_kernel                   k_bwd_dx;
     ama10_cl_kernel                   k_bwd_dw;
+    ama10_cl_kernel                   k_fwd64;
+    ama10_cl_kernel                   k_bwd_dx64;
+    ama10_cl_kernel                   k_bwd_dw64;
     ama10_cl_kernel                   k_gdn_fwd;
     ama10_cl_kernel                   k_gdn_bwd;
     ama10_cl_mem                      dummy_bias;

@@ -38,6 +38,7 @@ void ama10_ocl_shutdown(void);
 int  ama10_ocl_is_enabled(void);
 void ama10_ocl_set_enabled(int enabled);
 void ama10_ocl_invalidate_weights(void); /* Call after optimizer step to refresh VRAM weight cache */
+void ama10_ocl_core_set_accum_flags(int zero_on_entry, int flush_to_host); /* VRAM-resident grad accum */
 AMA10OpenCLInfo ama10_ocl_get_info(void);
 
 /* GPU-accelerated Linear Forward/Backward (thread-safe, persistent device scratch buffers):

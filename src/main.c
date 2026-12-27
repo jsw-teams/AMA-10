@@ -220,6 +220,11 @@ int main(int argc, char **argv) {
     int upcycle_benc = 0;
     int upcycle_bdec = 0;
     int upcycle_dff = 0;
+    int upcycle_moe_e = 0;
+    int upcycle_moe_k = 2;
+    int upcycle_moe_ff = 512;
+    int upcycle_hq = 0;
+    int enable_inject_jepa = 0;
     float chunk_ratio_override = 0.0f;
     float lr_muon = 1.5e-2f;
     float lr_adamw = 3.0e-3f;
@@ -256,6 +261,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--upcycle-benc") == 0 && i + 1 < argc) upcycle_benc = atoi(argv[++i]);
         else if (strcmp(argv[i], "--upcycle-bdec") == 0 && i + 1 < argc) upcycle_bdec = atoi(argv[++i]);
         else if (strcmp(argv[i], "--upcycle-dff") == 0 && i + 1 < argc) upcycle_dff = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--upcycle-moe") == 0 && i + 3 < argc) {
+            upcycle_moe_e  = atoi(argv[++i]);
+            upcycle_moe_k  = atoi(argv[++i]);
+            upcycle_moe_ff = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--upcycle-hq") == 0) upcycle_hq = 1;
+        else if (strcmp(argv[i], "--inject-jepa") == 0) enable_inject_jepa = 1;
         else if (strcmp(argv[i], "--chunk-ratio") == 0 && i + 1 < argc) chunk_ratio_override = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-adamw") == 0 && i + 1 < argc) lr_adamw = (float)atof(argv[++i]);
@@ -365,25 +377,47 @@ int main(int argc, char **argv) {
             if (upcycle_layers > m.cfg.n_core_layers ||
                 upcycle_benc   > m.cfg.n_byte_enc_layers ||
                 upcycle_bdec   > m.cfg.n_byte_dec_layers ||
-                upcycle_dff    > m.cfg.d_ff) {
+                upcycle_dff    > m.cfg.d_ff ||
+                upcycle_moe_e  > m.cfg.n_experts) {
                 int tgt_L  = (upcycle_layers > m.cfg.n_core_layers)     ? upcycle_layers : m.cfg.n_core_layers;
                 int tgt_be = (upcycle_benc   > m.cfg.n_byte_enc_layers) ? upcycle_benc   : m.cfg.n_byte_enc_layers;
                 int tgt_bd = (upcycle_bdec   > m.cfg.n_byte_dec_layers) ? upcycle_bdec   : m.cfg.n_byte_dec_layers;
                 int tgt_ff = (upcycle_dff    > m.cfg.d_ff)              ? upcycle_dff    : m.cfg.d_ff;
+                int tgt_me = (upcycle_moe_e  > m.cfg.n_experts)         ? upcycle_moe_e  : m.cfg.n_experts;
+                int tgt_mk = (upcycle_moe_e  > m.cfg.n_experts)         ? upcycle_moe_k  : m.cfg.moe_top_k;
+                int tgt_mf = (upcycle_moe_e  > m.cfg.n_experts)         ? upcycle_moe_ff : m.cfg.moe_d_ff;
                 AMA10Model up;
-                if (ama10_model_upcycle_from_ex(&up, &m, tgt_L, tgt_be, tgt_bd, tgt_ff) != 0) {
-                    fprintf(stderr, "[Error] Tri-Axis Upcycling failed (%dL/%dBE/%dBD/ff=%d -> %dL/%dBE/%dBD/ff=%d)\n",
-                            m.cfg.n_core_layers, m.cfg.n_byte_enc_layers, m.cfg.n_byte_dec_layers, m.cfg.d_ff,
-                            tgt_L, tgt_be, tgt_bd, tgt_ff);
+                if (ama10_model_upcycle_moe(&up, &m, tgt_L, tgt_be, tgt_bd, tgt_ff, tgt_me, tgt_mk, tgt_mf) != 0) {
+                    fprintf(stderr, "[Error] Upcycling failed\n");
                     ama10_model_free(&m);
                     if (has_ds) ama10_dataset_free(&ds);
                     return 1;
                 }
-                printf("[Upcycle] Tri-Axis Function-Preserving Expansion: %dL/%dBE/%dBD d_ff=%d (%zu params) -> %dL/%dBE/%dBD d_ff=%d (%zu params)\n",
-                       m.cfg.n_core_layers, m.cfg.n_byte_enc_layers, m.cfg.n_byte_dec_layers, m.cfg.d_ff, m.params.total_numel,
-                       up.cfg.n_core_layers, up.cfg.n_byte_enc_layers, up.cfg.n_byte_dec_layers, up.cfg.d_ff, up.params.total_numel);
+                printf("[Upcycle] Function-Preserving Expansion: %dL/%dBE/%dBD ff=%d E=%d (%zu params) -> %dL/%dBE/%dBD ff=%d E=%d(k=%d,ef=%d) (%zu params)\n",
+                       m.cfg.n_core_layers, m.cfg.n_byte_enc_layers, m.cfg.n_byte_dec_layers, m.cfg.d_ff, m.cfg.n_experts, m.params.total_numel,
+                       up.cfg.n_core_layers, up.cfg.n_byte_enc_layers, up.cfg.n_byte_dec_layers, up.cfg.d_ff,
+                       up.cfg.n_experts, up.cfg.moe_top_k, up.cfg.moe_d_ff, up.params.total_numel);
                 ama10_model_free(&m);
                 m = up;
+            }
+            if (upcycle_hq || (enable_inject_jepa && !m.cfg.use_inject_jepa)) {
+                int new_vis = upcycle_hq ? 192 : m.cfg.vision_patch_dim;
+                int new_aud = upcycle_hq ? 64  : m.cfg.audio_frame_dim;
+                int new_ij  = (upcycle_hq || enable_inject_jepa) ? 1 : m.cfg.use_inject_jepa;
+                AMA10Model uphq;
+                if (ama10_model_upcycle_hq(&uphq, &m, new_vis, new_aud, new_ij) != 0) {
+                    fprintf(stderr, "[Error] HQ/Inject-JEPA upcycling failed\n");
+                    ama10_model_free(&m);
+                    if (has_ds) ama10_dataset_free(&ds);
+                    return 1;
+                }
+                printf("[Upcycle-HQ] Preserved 100%% Language/MoE Core | Vis(%d->%d) Aud(%d->%d) Inject-JEPA(%d->%d) | %zu params\n",
+                       m.cfg.vision_patch_dim, uphq.cfg.vision_patch_dim,
+                       m.cfg.audio_frame_dim,  uphq.cfg.audio_frame_dim,
+                       m.cfg.use_inject_jepa,  uphq.cfg.use_inject_jepa,
+                       uphq.params.total_numel);
+                ama10_model_free(&m);
+                m = uphq;
             }
             if (chunk_ratio_override >= 0.15f && chunk_ratio_override <= 0.90f) {
                 m.cfg.target_chunk_ratio = chunk_ratio_override;
@@ -541,9 +575,15 @@ int main(int argc, char **argv) {
 #ifdef AMA10_USE_OPENMP
                     double pt0 = omp_get_wtime();
 #endif
+                    if (grad_accum > 1) {
+                        ama10_ocl_core_set_accum_flags(ac == 0, ac == grad_accum - 1);
+                    }
                     AMA10LossReport br = ama10_model_batch_forward_backward(
                         &m, &batch_ws, workers, n_threads, batch_items, batch_size,
                         m.cfg.recurrent_steps, 1, batch_fseeds, &cnt_v, &cnt_a, &m_T, &m_M);
+                    if (grad_accum > 1 && ac == grad_accum - 1) {
+                        ama10_ocl_core_set_accum_flags(1, 1);
+                    }
 #ifdef AMA10_USE_OPENMP
                     double pt1 = omp_get_wtime();
                     if (getenv("AMA10_PROFILE")) {

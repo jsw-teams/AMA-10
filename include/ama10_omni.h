@@ -72,6 +72,8 @@ typedef struct {
     float        *w_mtp2, *dw_mtp2; /* [vocab_size, D] Multi-horizon byte head t+2 */
     float        *w_mtp3, *dw_mtp3; /* [vocab_size, D] Multi-horizon byte head t+3 */
     float        *w_jepa, *dw_jepa; /* [D, D] Latent future-chunk JEPA head        */
+    float        *w_jepa_inj, *dw_jepa_inj; /* [D, D] Closed-loop Inject-JEPA proj */
+    float        *alpha_jepa, *dalpha_jepa; /* [1] Zero-init tanh gate (0.0 step-0)*/
     AMA10FlowHead vis_flow;         /* Continuous Vision PSC-SRRF head             */
     AMA10FlowHead aud_flow;         /* Continuous Audio PSC-SRRF head              */
     AMA10FlowHead geo3d_flow;       /* Continuous 3D Spatial-Spectral PSC-SRRF head*/
@@ -132,9 +134,18 @@ void ama10_model_free(AMA10Model *m);
 void ama10_model_set_qat_mode(AMA10Model *m, int use_qat, int use_hadamard);
 void ama10_model_print_summary(const AMA10Model *m);
 
-/* Function-Preserving Tri-Axis Identity Upcycling (Core Depth + Byte-Enc/Dec GQA + SwiGLU d_ff):
-   Expands core layers, byte encoder/decoder depth (wo=0, w_down=0), and/or SwiGLU FFN width
-   (zero-init new w_down columns) with bit-exact step-0 preservation and immediate step-1 gradients. */
+/* Function-Preserving Quad-Axis Identity & Sparse MoE Upcycling
+   (Core Depth + Byte-Enc/Dec GQA + SwiGLU d_ff + Shared+Top-K Concept-MoE):
+   Guarantees bit-exact step-0 preservation (0.00e+00) while multiplying active/sparse capacity! */
+int ama10_model_upcycle_moe(AMA10Model *dst, const AMA10Model *src,
+                            int new_core_layers, int new_byte_enc_layers,
+                            int new_byte_dec_layers, int new_d_ff,
+                            int n_experts, int moe_top_k, int moe_d_ff);
+/* Language-Preserving HQ Multimodal + Closed-Loop Inject-JEPA Upcycling:
+   Keeps 100% of trained Core/MoE/Byte-LM/3D weights bit-exact while upgrading Vision (e.g. 48->192),
+   Audio (e.g. 32->64 16kHz Log-Mel), and enabling Zero-Init Closed-Loop Inject-JEPA! */
+int ama10_model_upcycle_hq(AMA10Model *dst, const AMA10Model *src,
+                           int new_vis_dim, int new_aud_dim, int enable_inject_jepa);
 int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
                                 int new_core_layers, int new_byte_enc_layers,
                                 int new_byte_dec_layers, int new_d_ff);

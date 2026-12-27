@@ -259,6 +259,193 @@ static const char *AMA10_OCL_KERNEL_DW =
 "    }\n"
 "}\n";
 
+/* High-Occupancy 64x64 (4x4 micro-tile) SGEMM kernels for 512x512 Attn/MoE/NS GEMMs:
+   Launches 4x more workgroups (64 vs 16 on 512x512) to saturate all 20 SMs on RTX 4050! */
+static const char *AMA10_OCL_KERNEL_FWD64 =
+"#define TS64 64\n"
+"#define WPT4 4\n"
+"__kernel void sgemm_nt_bias64(\n"
+"    __global const float* restrict X,\n"
+"    __global const float* restrict W,\n"
+"    __global const float* restrict B,\n"
+"    __global float* restrict Y,\n"
+"    const int M, const int K, const int N, const int has_bias)\n"
+"{\n"
+"    __local float As[TS64][BK + 1];\n"
+"    __local float Bs[BK][TS64 + 1];\n"
+"    const int lr = get_local_id(1);\n"
+"    const int lc = get_local_id(0);\n"
+"    const int row0 = get_group_id(1) * TS64;\n"
+"    const int col0 = get_group_id(0) * TS64;\n"
+"    float acc[WPT4][WPT4];\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i)\n"
+"        #pragma unroll\n"
+"        for (int j = 0; j < WPT4; ++j) acc[i][j] = 0.0f;\n"
+"    const int ntiles = (K + BK - 1) / BK;\n"
+"    for (int t = 0; t < ntiles; ++t) {\n"
+"        const int kbase = t * BK;\n"
+"        #pragma unroll\n"
+"        for (int s = 0; s < WPT4; ++s) {\n"
+"            int rA = lr + s * LS;\n"
+"            int grA = row0 + rA;\n"
+"            int gkA = kbase + lc;\n"
+"            As[rA][lc] = (grA < M && gkA < K) ? X[grA * K + gkA] : 0.0f;\n"
+"            int rB = lr + s * LS;\n"
+"            int gcB = col0 + rB;\n"
+"            int gkB = kbase + lc;\n"
+"            Bs[lc][rB] = (gcB < N && gkB < K) ? W[gcB * K + gkB] : 0.0f;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        #pragma unroll\n"
+"        for (int k = 0; k < BK; ++k) {\n"
+"            float av[WPT4], bv[WPT4];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i) av[i] = As[lr + i * LS][k];\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) bv[j] = Bs[k][lc + j * LS];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i)\n"
+"                #pragma unroll\n"
+"                for (int j = 0; j < WPT4; ++j) acc[i][j] = fma(av[i], bv[j], acc[i][j]);\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i) {\n"
+"        int gr = row0 + lr + i * LS;\n"
+"        if (gr < M) {\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) {\n"
+"                int gc = col0 + lc + j * LS;\n"
+"                if (gc < N) {\n"
+"                    float v = acc[i][j];\n"
+"                    if (has_bias) v += B[gc];\n"
+"                    Y[gr * N + gc] = v;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n";
+static const char *AMA10_OCL_KERNEL_DX64 =
+"__kernel void sgemm_nn_accum64(\n"
+"    __global const float* restrict dY,\n"
+"    __global const float* restrict W,\n"
+"    __global float* restrict dX,\n"
+"    const int M, const int N, const int K)\n"
+"{\n"
+"    __local float As[TS64][BK + 1];\n"
+"    __local float Bs[BK][TS64 + 1];\n"
+"    const int lr = get_local_id(1);\n"
+"    const int lc = get_local_id(0);\n"
+"    const int row0 = get_group_id(1) * TS64;\n"
+"    const int col0 = get_group_id(0) * TS64;\n"
+"    float acc[WPT4][WPT4];\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i)\n"
+"        #pragma unroll\n"
+"        for (int j = 0; j < WPT4; ++j) acc[i][j] = 0.0f;\n"
+"    const int ntiles = (N + BK - 1) / BK;\n"
+"    for (int t = 0; t < ntiles; ++t) {\n"
+"        const int nbase = t * BK;\n"
+"        #pragma unroll\n"
+"        for (int s = 0; s < WPT4; ++s) {\n"
+"            int rA = lr + s * LS;\n"
+"            int grA = row0 + rA;\n"
+"            int gnA = nbase + lc;\n"
+"            As[rA][lc] = (grA < M && gnA < N) ? dY[grA * N + gnA] : 0.0f;\n"
+"            int cB = lc + s * LS;\n"
+"            int gcB = col0 + cB;\n"
+"            int gnB = nbase + lr;\n"
+"            Bs[lr][cB] = (gnB < N && gcB < K) ? W[gnB * K + gcB] : 0.0f;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        #pragma unroll\n"
+"        for (int k = 0; k < BK; ++k) {\n"
+"            float av[WPT4], bv[WPT4];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i) av[i] = As[lr + i * LS][k];\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) bv[j] = Bs[k][lc + j * LS];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i)\n"
+"                #pragma unroll\n"
+"                for (int j = 0; j < WPT4; ++j) acc[i][j] = fma(av[i], bv[j], acc[i][j]);\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i) {\n"
+"        int gr = row0 + lr + i * LS;\n"
+"        if (gr < M) {\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) {\n"
+"                int gc = col0 + lc + j * LS;\n"
+"                if (gc < K) dX[gr * K + gc] += acc[i][j];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n";
+static const char *AMA10_OCL_KERNEL_DW64 =
+"__kernel void sgemm_tn_accum64(\n"
+"    __global const float* restrict dY,\n"
+"    __global const float* restrict X,\n"
+"    __global float* restrict dW,\n"
+"    const int M, const int N, const int K)\n"
+"{\n"
+"    __local float As[TS64][BK + 1];\n"
+"    __local float Bs[BK][TS64 + 1];\n"
+"    const int lr = get_local_id(1);\n"
+"    const int lc = get_local_id(0);\n"
+"    const int row0 = get_group_id(1) * TS64;\n"
+"    const int col0 = get_group_id(0) * TS64;\n"
+"    float acc[WPT4][WPT4];\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i)\n"
+"        #pragma unroll\n"
+"        for (int j = 0; j < WPT4; ++j) acc[i][j] = 0.0f;\n"
+"    const int ntiles = (M + BK - 1) / BK;\n"
+"    for (int t = 0; t < ntiles; ++t) {\n"
+"        const int mbase = t * BK;\n"
+"        #pragma unroll\n"
+"        for (int s = 0; s < WPT4; ++s) {\n"
+"            int cA = lc + s * LS;\n"
+"            int gn = row0 + cA;\n"
+"            int gmA = mbase + lr;\n"
+"            As[cA][lr] = (gmA < M && gn < N) ? dY[gmA * N + gn] : 0.0f;\n"
+"            int cB = lc + s * LS;\n"
+"            int gk = col0 + cB;\n"
+"            int gmB = mbase + lr;\n"
+"            Bs[lr][cB] = (gmB < M && gk < K) ? X[gmB * K + gk] : 0.0f;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        #pragma unroll\n"
+"        for (int k = 0; k < BK; ++k) {\n"
+"            float av[WPT4], bv[WPT4];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i) av[i] = As[lr + i * LS][k];\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) bv[j] = Bs[k][lc + j * LS];\n"
+"            #pragma unroll\n"
+"            for (int i = 0; i < WPT4; ++i)\n"
+"                #pragma unroll\n"
+"                for (int j = 0; j < WPT4; ++j) acc[i][j] = fma(av[i], bv[j], acc[i][j]);\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < WPT4; ++i) {\n"
+"        int gn = row0 + lr + i * LS;\n"
+"        if (gn < N) {\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < WPT4; ++j) {\n"
+"                int gk = col0 + lc + j * LS;\n"
+"                if (gk < K) dW[gn * K + gk] += acc[i][j];\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n";
+
 /* On-Chip SLM + VRAM-Resident Ragged-Batched Gated DeltaNet Forward & Backward Kernels.
    1 workgroup per (b, h), local_size = hd (<= 64). S_mat / dS_mat live in bank-conflict-free
    local memory [hd * (hd + 1)], while per-step states S_t stay 100% resident in GDDR6 VRAM. */
@@ -275,7 +462,7 @@ static const char *AMA10_OCL_KERNEL_GDN_FWD =
 "    __global const int* restrict M_list,\n"
 "    __global const int* restrict M_offsets,\n"
 "    __local float* S_mat,\n"
-"    const int H, const int hd)\n"
+"    const int H, const int hd, const int save_states)\n"
 "{\n"
 "    const int wg = get_group_id(0);\n"
 "    const int b = wg / H;\n"
@@ -290,7 +477,7 @@ static const char *AMA10_OCL_KERNEL_GDN_FWD =
 "    size_t st0 = ((size_t)(off + b) * (size_t)H + (size_t)h) * h2 + (size_t)i * (size_t)hd;\n"
 "    for (int j = 0; j < hd; ++j) {\n"
 "        S_mat[i * stride + j] = 0.0f;\n"
-"        states[st0 + j] = 0.0f;\n"
+"        if (save_states) states[st0 + j] = 0.0f;\n"
 "    }\n"
 "    for (int t = 0; t < Mb; ++t) {\n"
 "        const int gt = off + t;\n"
@@ -308,12 +495,20 @@ static const char *AMA10_OCL_KERNEL_GDN_FWD =
 "        gdn_u[base + i] = u_i;\n"
 "        const float be_i = beta * (v_i - alpha * u_i);\n"
 "        float y_i = 0.0f;\n"
-"        size_t dst = ((size_t)(off + b + t + 1) * (size_t)H + (size_t)h) * h2 + (size_t)i * (size_t)hd;\n"
-"        for (int j = 0; j < hd; ++j) {\n"
-"            float s = fma(alpha, S_mat[i * stride + j], be_i * kt[j]);\n"
-"            S_mat[i * stride + j] = s;\n"
-"            states[dst + j] = s;\n"
-"            y_i = fma(s, qt[j], y_i);\n"
+"        if (save_states) {\n"
+"            size_t dst = ((size_t)(off + b + t + 1) * (size_t)H + (size_t)h) * h2 + (size_t)i * (size_t)hd;\n"
+"            for (int j = 0; j < hd; ++j) {\n"
+"                float s = fma(alpha, S_mat[i * stride + j], be_i * kt[j]);\n"
+"                S_mat[i * stride + j] = s;\n"
+"                states[dst + j] = s;\n"
+"                y_i = fma(s, qt[j], y_i);\n"
+"            }\n"
+"        } else {\n"
+"            for (int j = 0; j < hd; ++j) {\n"
+"                float s = fma(alpha, S_mat[i * stride + j], be_i * kt[j]);\n"
+"                S_mat[i * stride + j] = s;\n"
+"                y_i = fma(s, qt[j], y_i);\n"
+"            }\n"
 "        }\n"
 "        mix_out[base + i] = y_i;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
@@ -472,6 +667,9 @@ typedef struct {
     cl_kernel        k_fwd;
     cl_kernel        k_bwd_dx;
     cl_kernel        k_bwd_dw;
+    cl_kernel        k_fwd64;
+    cl_kernel        k_bwd_dx64;
+    cl_kernel        k_bwd_dw64;
     cl_kernel        k_gdn_fwd;
     cl_kernel        k_gdn_bwd;
     cl_kernel        k_ns_lincomb;
@@ -499,13 +697,13 @@ typedef struct {
     } gdn_scache[32];
     int gdn_scache_count;
 
-    /* VRAM-Resident Weight Cache (eliminates redundant PCIe weight copies across mini-batches) */
+    /* VRAM-Resident Weight Cache (O(1) open-addressed 4096-slot pointer hash table) */
     struct {
         const float *host_ptr;
         size_t       bytes;
         cl_mem       dev_buf;
         uint64_t     version;
-    } wcache[512];
+    } wcache[4096];
     int      wcache_count;
     uint64_t weight_version;
 } OCLState;
@@ -557,29 +755,35 @@ static int ensure_buf(cl_mem *buf, size_t *cap, size_t need_bytes) {
 }
 
 static cl_mem get_vram_weight(const float *host_w, size_t sz_bytes) {
-    for (int i = 0; i < g_ocl.wcache_count; ++i) {
-        if (g_ocl.wcache[i].host_ptr == host_w && g_ocl.wcache[i].bytes == sz_bytes) {
-            if (g_ocl.wcache[i].version != g_ocl.weight_version) {
-                g_ocl.f_EnqueueWriteBuffer(g_ocl.queue, g_ocl.wcache[i].dev_buf, CL_FALSE,
+    uintptr_t h = ((uintptr_t)host_w >> 4) ^ ((uintptr_t)host_w >> 16);
+    uint32_t slot = (uint32_t)((h * 2654435761u) & 4095u);
+    for (int probe = 0; probe < 4096; ++probe) {
+        uint32_t idx = (slot + (uint32_t)probe) & 4095u;
+        if (g_ocl.wcache[idx].host_ptr == NULL) {
+            if (g_ocl.wcache_count < 3072) {
+                cl_int err = 0;
+                cl_mem dev = g_ocl.f_CreateBuffer(g_ocl.ctx, CL_MEM_READ_WRITE, sz_bytes, NULL, &err);
+                if (err == CL_SUCCESS && dev) {
+                    g_ocl.f_EnqueueWriteBuffer(g_ocl.queue, dev, CL_FALSE, 0, sz_bytes, host_w, 0, NULL, NULL);
+                    g_ocl.wcache[idx].host_ptr = host_w;
+                    g_ocl.wcache[idx].bytes    = sz_bytes;
+                    g_ocl.wcache[idx].dev_buf  = dev;
+                    g_ocl.wcache[idx].version  = g_ocl.weight_version;
+                    g_ocl.wcache_count++;
+                    return dev;
+                }
+            }
+            break;
+        }
+        if (g_ocl.wcache[idx].host_ptr == host_w && g_ocl.wcache[idx].bytes == sz_bytes) {
+            if (g_ocl.wcache[idx].version != g_ocl.weight_version) {
+                g_ocl.f_EnqueueWriteBuffer(g_ocl.queue, g_ocl.wcache[idx].dev_buf, CL_FALSE,
                                            0, sz_bytes, host_w, 0, NULL, NULL);
-                g_ocl.wcache[i].version = g_ocl.weight_version;
+                g_ocl.wcache[idx].version = g_ocl.weight_version;
             } else {
                 g_ocl.info.vram_cache_hits++;
             }
-            return g_ocl.wcache[i].dev_buf;
-        }
-    }
-    if (g_ocl.wcache_count < 512) {
-        cl_int err = 0;
-        cl_mem dev = g_ocl.f_CreateBuffer(g_ocl.ctx, CL_MEM_READ_WRITE, sz_bytes, NULL, &err);
-        if (err == CL_SUCCESS && dev) {
-            g_ocl.f_EnqueueWriteBuffer(g_ocl.queue, dev, CL_FALSE, 0, sz_bytes, host_w, 0, NULL, NULL);
-            int idx = g_ocl.wcache_count++;
-            g_ocl.wcache[idx].host_ptr = host_w;
-            g_ocl.wcache[idx].bytes    = sz_bytes;
-            g_ocl.wcache[idx].dev_buf  = dev;
-            g_ocl.wcache[idx].version  = g_ocl.weight_version;
-            return dev;
+            return g_ocl.wcache[idx].dev_buf;
         }
     }
     /* Fallback to transient scratch buffer B */
@@ -685,15 +889,17 @@ int ama10_ocl_init(int platform_idx, int device_idx) {
     g_ocl.queue = g_ocl.f_CreateCommandQueue(g_ocl.ctx, best_dev, 0, &err);
     if (err != CL_SUCCESS || !g_ocl.queue) return -6;
 
-    const char *srcs[6] = {
+    const char *srcs[9] = {
         AMA10_OCL_KERNEL_FWD, AMA10_OCL_KERNEL_DX, AMA10_OCL_KERNEL_DW,
+        AMA10_OCL_KERNEL_FWD64, AMA10_OCL_KERNEL_DX64, AMA10_OCL_KERNEL_DW64,
         AMA10_OCL_KERNEL_GDN_FWD, AMA10_OCL_KERNEL_GDN_BWD, AMA10_OCL_KERNEL_NS
     };
-    size_t lens[6] = {
+    size_t lens[9] = {
         strlen(AMA10_OCL_KERNEL_FWD), strlen(AMA10_OCL_KERNEL_DX), strlen(AMA10_OCL_KERNEL_DW),
+        strlen(AMA10_OCL_KERNEL_FWD64), strlen(AMA10_OCL_KERNEL_DX64), strlen(AMA10_OCL_KERNEL_DW64),
         strlen(AMA10_OCL_KERNEL_GDN_FWD), strlen(AMA10_OCL_KERNEL_GDN_BWD), strlen(AMA10_OCL_KERNEL_NS)
     };
-    g_ocl.prog = g_ocl.f_CreateProgramWithSource(g_ocl.ctx, 6, srcs, lens, &err);
+    g_ocl.prog = g_ocl.f_CreateProgramWithSource(g_ocl.ctx, 9, srcs, lens, &err);
     if (err != CL_SUCCESS || !g_ocl.prog) return -7;
 
     err = g_ocl.f_BuildProgram(g_ocl.prog, 1, &best_dev, "-cl-fast-relaxed-math", NULL, NULL);
@@ -704,15 +910,19 @@ int ama10_ocl_init(int platform_idx, int device_idx) {
         return -8;
     }
 
-    g_ocl.k_fwd        = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nt_bias",   &err);
-    g_ocl.k_bwd_dx     = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nn_accum",  &err);
-    g_ocl.k_bwd_dw     = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_tn_accum",  &err);
-    g_ocl.k_gdn_fwd    = g_ocl.f_CreateKernel(g_ocl.prog, "gdn_batched_fwd", &err);
-    g_ocl.k_gdn_bwd    = g_ocl.f_CreateKernel(g_ocl.prog, "gdn_batched_bwd", &err);
-    g_ocl.k_ns_lincomb = g_ocl.f_CreateKernel(g_ocl.prog, "ns_lincomb",      &err);
-    g_ocl.k_ns_scale   = g_ocl.f_CreateKernel(g_ocl.prog, "ns_scale",        &err);
-    if (!g_ocl.k_fwd || !g_ocl.k_bwd_dx || !g_ocl.k_bwd_dw || !g_ocl.k_gdn_fwd ||
-        !g_ocl.k_gdn_bwd || !g_ocl.k_ns_lincomb || !g_ocl.k_ns_scale) return -9;
+    g_ocl.k_fwd        = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nt_bias",    &err);
+    g_ocl.k_bwd_dx     = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nn_accum",   &err);
+    g_ocl.k_bwd_dw     = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_tn_accum",   &err);
+    g_ocl.k_fwd64      = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nt_bias64",  &err);
+    g_ocl.k_bwd_dx64   = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_nn_accum64", &err);
+    g_ocl.k_bwd_dw64   = g_ocl.f_CreateKernel(g_ocl.prog, "sgemm_tn_accum64", &err);
+    g_ocl.k_gdn_fwd    = g_ocl.f_CreateKernel(g_ocl.prog, "gdn_batched_fwd",  &err);
+    g_ocl.k_gdn_bwd    = g_ocl.f_CreateKernel(g_ocl.prog, "gdn_batched_bwd",  &err);
+    g_ocl.k_ns_lincomb = g_ocl.f_CreateKernel(g_ocl.prog, "ns_lincomb",       &err);
+    g_ocl.k_ns_scale   = g_ocl.f_CreateKernel(g_ocl.prog, "ns_scale",         &err);
+    if (!g_ocl.k_fwd || !g_ocl.k_bwd_dx || !g_ocl.k_bwd_dw ||
+        !g_ocl.k_fwd64 || !g_ocl.k_bwd_dx64 || !g_ocl.k_bwd_dw64 ||
+        !g_ocl.k_gdn_fwd || !g_ocl.k_gdn_bwd || !g_ocl.k_ns_lincomb || !g_ocl.k_ns_scale) return -9;
 
     g_ocl.info.available = 1;
     g_ocl.info.enabled   = 1;
@@ -722,7 +932,7 @@ int ama10_ocl_init(int platform_idx, int device_idx) {
 void ama10_ocl_shutdown(void) {
     if (!g_ocl.initialized) return;
     ama10_ocl_core_shutdown();
-    for (int i = 0; i < g_ocl.wcache_count; ++i) {
+    for (int i = 0; i < 4096; ++i) {
         if (g_ocl.wcache[i].dev_buf) g_ocl.f_ReleaseMemObject(g_ocl.wcache[i].dev_buf);
     }
     for (int i = 0; i < g_ocl.gdn_scache_count; ++i) {
@@ -755,6 +965,9 @@ void ama10_ocl_shutdown(void) {
     if (g_ocl.k_fwd)      g_ocl.f_ReleaseKernel(g_ocl.k_fwd);
     if (g_ocl.k_bwd_dx)   g_ocl.f_ReleaseKernel(g_ocl.k_bwd_dx);
     if (g_ocl.k_bwd_dw)   g_ocl.f_ReleaseKernel(g_ocl.k_bwd_dw);
+    if (g_ocl.k_fwd64)    g_ocl.f_ReleaseKernel(g_ocl.k_fwd64);
+    if (g_ocl.k_bwd_dx64) g_ocl.f_ReleaseKernel(g_ocl.k_bwd_dx64);
+    if (g_ocl.k_bwd_dw64) g_ocl.f_ReleaseKernel(g_ocl.k_bwd_dw64);
     if (g_ocl.k_gdn_fwd)    g_ocl.f_ReleaseKernel(g_ocl.k_gdn_fwd);
     if (g_ocl.k_gdn_bwd)    g_ocl.f_ReleaseKernel(g_ocl.k_gdn_bwd);
     if (g_ocl.k_ns_lincomb) g_ocl.f_ReleaseKernel(g_ocl.k_ns_lincomb);
@@ -787,6 +1000,10 @@ AMA10OpenCLInfo ama10_ocl_get_info(void) {
 static size_t grid_64_as_16(int v) {
     /* Each 16-thread workgroup dimension covers TS=128 output elements (WPT=8) */
     return (size_t)(((v + 127) / 128) * 16);
+}
+static size_t grid_ts64_as_16(int v) {
+    /* Each 16-thread workgroup dimension covers TS64=64 output elements (WPT4=4) */
+    return (size_t)(((v + 63) / 64) * 16);
 }
 
 int ama10_ocl_linear_forward(float *y, const float *x, const float *w, const float *b,
@@ -1069,9 +1286,11 @@ int ama10_ocl_gdn_batched_forward(const void *state_key,
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd,  7, sizeof(cl_mem), &st_dev);
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd,  8, sizeof(cl_mem), &g_ocl.gbuf_mlist);
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd,  9, sizeof(cl_mem), &g_ocl.gbuf_moff);
+    int save_states = 1;
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd, 10, slm_bytes,      NULL);
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd, 11, sizeof(int),    &H);
     g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd, 12, sizeof(int),    &hd);
+    g_ocl.f_SetKernelArg(g_ocl.k_gdn_fwd, 13, sizeof(int),    &save_states);
 
     size_t lws = (size_t)hd;
     size_t gws = (size_t)B * (size_t)H * (size_t)hd;
@@ -1200,8 +1419,14 @@ int ama10_ocl_newton_schulz_5(float *W, int R, int C, int steps) {
     const int n_rc = R * C;
 
     size_t lws2[2]   = { 16, 16 };
-    size_t gws_rr[2] = { grid_64_as_16(R), grid_64_as_16(R) };
-    size_t gws_rc[2] = { grid_64_as_16(C), grid_64_as_16(R) };
+    int use64_rr = (((R + 127) / 128) * ((R + 127) / 128) < 32);
+    int use64_rc = (((R + 127) / 128) * ((C + 127) / 128) < 32);
+    cl_kernel kf_rr = use64_rr ? g_ocl.k_fwd64    : g_ocl.k_fwd;
+    cl_kernel kd_rc = use64_rc ? g_ocl.k_bwd_dx64 : g_ocl.k_bwd_dx;
+    size_t gws_rr[2] = { use64_rr ? grid_ts64_as_16(R) : grid_64_as_16(R),
+                         use64_rr ? grid_ts64_as_16(R) : grid_64_as_16(R) };
+    size_t gws_rc[2] = { use64_rc ? grid_ts64_as_16(C) : grid_64_as_16(C),
+                         use64_rc ? grid_ts64_as_16(R) : grid_64_as_16(R) };
     size_t lws1      = 256;
     size_t gws1_rr   = (size_t)(((n_rr + 255) / 256) * 256);
     size_t gws1_rc   = (size_t)(((n_rc + 255) / 256) * 256);
@@ -1211,27 +1436,27 @@ int ama10_ocl_newton_schulz_5(float *W, int R, int C, int steps) {
 
     for (int s = 0; s < steps && err == CL_SUCCESS; ++s) {
         /* 1. A[R, R] = W[R, C] @ W[R, C]^T */
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 0, sizeof(cl_mem), &cur_w);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 1, sizeof(cl_mem), &cur_w);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 2, sizeof(cl_mem), &g_ocl.buf_bias);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 3, sizeof(cl_mem), &g_ocl.ns_a);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 4, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 5, sizeof(int), &C);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 6, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 7, sizeof(int), &no_bias);
-        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, g_ocl.k_fwd, 2, NULL, gws_rr, lws2, 0, NULL, NULL);
+        g_ocl.f_SetKernelArg(kf_rr, 0, sizeof(cl_mem), &cur_w);
+        g_ocl.f_SetKernelArg(kf_rr, 1, sizeof(cl_mem), &cur_w);
+        g_ocl.f_SetKernelArg(kf_rr, 2, sizeof(cl_mem), &g_ocl.buf_bias);
+        g_ocl.f_SetKernelArg(kf_rr, 3, sizeof(cl_mem), &g_ocl.ns_a);
+        g_ocl.f_SetKernelArg(kf_rr, 4, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kf_rr, 5, sizeof(int), &C);
+        g_ocl.f_SetKernelArg(kf_rr, 6, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kf_rr, 7, sizeof(int), &no_bias);
+        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, kf_rr, 2, NULL, gws_rr, lws2, 0, NULL, NULL);
         if (err != CL_SUCCESS) break;
 
         /* 2. A2[R, R] = A[R, R] @ A[R, R]^T (A is symmetric) */
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 0, sizeof(cl_mem), &g_ocl.ns_a);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 1, sizeof(cl_mem), &g_ocl.ns_a);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 2, sizeof(cl_mem), &g_ocl.buf_bias);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 3, sizeof(cl_mem), &g_ocl.ns_a2);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 4, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 5, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 6, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_fwd, 7, sizeof(int), &no_bias);
-        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, g_ocl.k_fwd, 2, NULL, gws_rr, lws2, 0, NULL, NULL);
+        g_ocl.f_SetKernelArg(kf_rr, 0, sizeof(cl_mem), &g_ocl.ns_a);
+        g_ocl.f_SetKernelArg(kf_rr, 1, sizeof(cl_mem), &g_ocl.ns_a);
+        g_ocl.f_SetKernelArg(kf_rr, 2, sizeof(cl_mem), &g_ocl.buf_bias);
+        g_ocl.f_SetKernelArg(kf_rr, 3, sizeof(cl_mem), &g_ocl.ns_a2);
+        g_ocl.f_SetKernelArg(kf_rr, 4, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kf_rr, 5, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kf_rr, 6, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kf_rr, 7, sizeof(int), &no_bias);
+        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, kf_rr, 2, NULL, gws_rr, lws2, 0, NULL, NULL);
         if (err != CL_SUCCESS) break;
 
         /* 3. B = b * A + c * A2 */
@@ -1253,13 +1478,13 @@ int ama10_ocl_newton_schulz_5(float *W, int R, int C, int steps) {
         if (err != CL_SUCCESS) break;
 
         /* 5. Wn += B[R, R] @ W[R, C] */
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 0, sizeof(cl_mem), &g_ocl.ns_b);
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 1, sizeof(cl_mem), &cur_w);
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 2, sizeof(cl_mem), &next_w);
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 3, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 4, sizeof(int), &R);
-        g_ocl.f_SetKernelArg(g_ocl.k_bwd_dx, 5, sizeof(int), &C);
-        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, g_ocl.k_bwd_dx, 2, NULL, gws_rc, lws2, 0, NULL, NULL);
+        g_ocl.f_SetKernelArg(kd_rc, 0, sizeof(cl_mem), &g_ocl.ns_b);
+        g_ocl.f_SetKernelArg(kd_rc, 1, sizeof(cl_mem), &cur_w);
+        g_ocl.f_SetKernelArg(kd_rc, 2, sizeof(cl_mem), &next_w);
+        g_ocl.f_SetKernelArg(kd_rc, 3, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kd_rc, 4, sizeof(int), &R);
+        g_ocl.f_SetKernelArg(kd_rc, 5, sizeof(int), &C);
+        err = g_ocl.f_EnqueueNDRangeKernel(g_ocl.queue, kd_rc, 2, NULL, gws_rc, lws2, 0, NULL, NULL);
         if (err != CL_SUCCESS) break;
 
         cl_mem tmp = cur_w; cur_w = next_w; next_w = tmp;
@@ -1334,6 +1559,9 @@ int ama10_ocl_get_handle(AMA10OCLHandle *out) {
     out->k_fwd                     = g_ocl.k_fwd;
     out->k_bwd_dx                  = g_ocl.k_bwd_dx;
     out->k_bwd_dw                  = g_ocl.k_bwd_dw;
+    out->k_fwd64                   = g_ocl.k_fwd64;
+    out->k_bwd_dx64                = g_ocl.k_bwd_dx64;
+    out->k_bwd_dw64                = g_ocl.k_bwd_dw64;
     out->k_gdn_fwd                 = g_ocl.k_gdn_fwd;
     out->k_gdn_bwd                 = g_ocl.k_gdn_bwd;
     out->dummy_bias                = g_ocl.buf_bias;

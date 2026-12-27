@@ -31,13 +31,27 @@ typedef struct {
     float mean_chunk_ratio;
     int   chunker_healthy;
 
-    /* Vision, Audio & 3D Real-World Metrics */
-    float val_vision_psnr_db;
+    /* Vision, Audio & 3D Real-World Metrics (Free-Running + Perceptual/Spectral!) */
+    float val_vision_psnr_db;         /* Diagnostic only: 1-step teacher-forced */
+    float val_vision_freerun_psnr_db; /* True autoregressive free-run PSNR */
+    float val_vision_ssim;            /* Full-image SSIM on free-run rollout (>= 0.72) */
     float live_vision_std;
-    float val_audio_snr_db;
+    float live_vision_seam_ratio;     /* Patch boundary/interior gradient ratio (<= 1.35) */
+    float live_vision_prompt_delta;   /* Image sensitivity to distinct prompts (>= 0.08) */
+    int   live_vision_img_w;          /* Real pixel width (must be >= 32, rejects 10x10 mosaic!) */
+
+    float val_audio_snr_db;           /* Diagnostic only: 1-step teacher-forced */
+    float val_audio_freerun_lsd_db;   /* Free-run Multi-Res Log-Spectral Distance (<= 2.2 dB) */
+    float val_audio_spec_corr;        /* Free-run log-spectrum correlation (>= 0.70) */
     float live_audio_rms;
-    float val_3d_psnr_db;
+    float live_audio_duration_sec;    /* Real generated audio length (must be >= 1.0 s!) */
+    float live_audio_flatness;        /* Spectral flatness (0.02..0.45, rejects noise/buzz) */
+    float live_audio_prompt_delta;    /* Audio sensitivity to distinct prompts (>= 0.03) */
+
+    float val_3d_psnr_db;             /* Diagnostic only: 1-step teacher-forced */
+    float val_3d_freerun_chamfer;     /* Free-run bidirectional Chamfer Distance (<= 0.08) */
     float live_3d_std;
+    float live_3d_prompt_delta;       /* 3D geometry sensitivity to distinct prompts (>= 0.05) */
 
     /* Security & Live Generation Quality */
     float role_isolation_delta;  /* > 0 proves non-spoofable role channel */

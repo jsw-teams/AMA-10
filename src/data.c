@@ -193,36 +193,50 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     if (geo3d_has) memset(geo3d_has, 0, (size_t)max_T * sizeof(int));
 
     const AMA10DataRecord *r = &ds->records[rec_idx % ds->n_records];
-    int reserve_media = 0;
-    if (r->n_vis > 0 && (int)ds->vision_patch_dim == Pv)  reserve_media += (int)r->n_vis + 2;
-    if (r->n_aud > 0 && (int)ds->audio_frame_dim  == Pa)  reserve_media += (int)r->n_aud + 2;
-    if (r->n_3d  > 0 && (int)ds->geo3d_patch_dim  == P3d) reserve_media += (int)r->n_3d  + 2;
-    if (reserve_media > max_T / 2) reserve_media = max_T / 2;
+    int has_v = (r->n_vis > 0 && (int)ds->vision_patch_dim == Pv);
+    int has_a = (r->n_aud > 0 && (int)ds->audio_frame_dim  == Pa);
+    int has_3 = (r->n_3d  > 0 && geo3d_in && geo3d_tgt && geo3d_has && (int)ds->geo3d_patch_dim == P3d);
+    int has_media = has_v || has_a || has_3;
 
-    int max_text = max_T - reserve_media - 2;
+    int reserve_media = 0;
+    if (has_v) reserve_media += (int)r->n_vis + 2;
+    if (has_a) reserve_media += (int)r->n_aud + 2;
+    if (has_3) reserve_media += (int)r->n_3d  + 2;
+    if (reserve_media > (max_T * 2) / 3) reserve_media = (max_T * 2) / 3;
+
+    int max_text = max_T - reserve_media - 3;
     if (max_text < 4) max_text = 4;
+    int copy_txt = (int)r->text_len;
+    if (copy_txt > max_text) copy_txt = max_text;
+
+    /* Bidirectional Any-to-Any Alignment (2026.12.29):
+       Even media records: [BOS] [TEXT] <MEDIA_START> [MEDIA...] <MEDIA_END> [EOS] (Generation / TTS)
+       Odd  media records: [BOS] <MEDIA_START> [MEDIA...] <MEDIA_END> [TEXT] [EOS] (Recognition / ASR!) */
+    int media_first = (has_media && ((rec_idx & 1U) == 1U)) ? 1 : 0;
 
     int pos = 0;
     mod[pos] = AMA10_MOD_TEXT;
     toks[pos++] = AMA10_TOK_BOS;
 
-    int copy_txt = (int)r->text_len;
-    if (copy_txt > max_text) copy_txt = max_text;
-    for (int i = 0; i < copy_txt; ++i) {
-        mod[pos] = AMA10_MOD_TEXT;
-        toks[pos] = (int)r->text_bytes[i];
-        tgts[pos - 1] = toks[pos];
-        pos++;
+    if (!media_first) {
+        for (int i = 0; i < copy_txt && pos < max_T - 2; ++i) {
+            mod[pos] = AMA10_MOD_TEXT;
+            toks[pos] = (int)r->text_bytes[i];
+            tgts[pos - 1] = toks[pos];
+            pos++;
+        }
+        if (!has_media) {
+            mod[pos] = AMA10_MOD_TEXT;
+            toks[pos] = AMA10_TOK_EOS;
+            tgts[pos - 1] = AMA10_TOK_EOS;
+            pos++;
+        }
     }
-    mod[pos] = AMA10_MOD_TEXT;
-    toks[pos] = AMA10_TOK_EOS;
-    tgts[pos - 1] = AMA10_TOK_EOS;
-    pos++;
 
-    /* Append real continuous vision patches if dimensions match */
-    if (r->n_vis > 0 && (int)ds->vision_patch_dim == Pv && pos + 3 < max_T) {
+    /* Continuous 1080P Vision tiles */
+    if (has_v && pos + 3 < max_T) {
         int nv = (int)r->n_vis;
-        if (pos + nv + 2 > max_T) nv = max_T - pos - 2;
+        if (pos + nv + 3 > max_T) nv = max_T - pos - 3;
         if (nv > 0) {
             mod[pos] = AMA10_MOD_TEXT;
             toks[pos] = AMA10_TOK_IMG_START;
@@ -243,10 +257,10 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
         }
     }
 
-    /* Append real continuous audio frames if dimensions match */
-    if (r->n_aud > 0 && (int)ds->audio_frame_dim == Pa && pos + 3 < max_T) {
+    /* Continuous 16 kHz Speech Log-Mel frames */
+    if (has_a && pos + 3 < max_T) {
         int na = (int)r->n_aud;
-        if (pos + na + 2 > max_T) na = max_T - pos - 2;
+        if (pos + na + 3 > max_T) na = max_T - pos - 3;
         if (na > 0) {
             mod[pos] = AMA10_MOD_TEXT;
             toks[pos] = AMA10_TOK_AUD_START;
@@ -267,10 +281,10 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
         }
     }
 
-    /* Append real continuous 3D XYZRGB point-patches if dimensions match */
-    if (r->n_3d > 0 && geo3d_in && geo3d_tgt && geo3d_has && (int)ds->geo3d_patch_dim == P3d && pos + 3 < max_T) {
+    /* Continuous 3D XYZRGB point-patches */
+    if (has_3 && pos + 3 < max_T) {
         int n3 = (int)r->n_3d;
-        if (pos + n3 + 2 > max_T) n3 = max_T - pos - 2;
+        if (pos + n3 + 3 > max_T) n3 = max_T - pos - 3;
         if (n3 > 0) {
             mod[pos] = AMA10_MOD_TEXT;
             toks[pos] = AMA10_TOK_3D_START;
@@ -288,6 +302,21 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
                 mod[pos] = AMA10_MOD_TEXT;
                 toks[pos++] = AMA10_TOK_3D_END;
             }
+        }
+    }
+
+    if (media_first && pos < max_T - 2) {
+        for (int i = 0; i < copy_txt && pos < max_T - 1; ++i) {
+            mod[pos] = AMA10_MOD_TEXT;
+            toks[pos] = (int)r->text_bytes[i];
+            tgts[pos - 1] = toks[pos];
+            pos++;
+        }
+        if (pos < max_T) {
+            mod[pos] = AMA10_MOD_TEXT;
+            toks[pos] = AMA10_TOK_EOS;
+            tgts[pos - 1] = AMA10_TOK_EOS;
+            pos++;
         }
     }
 

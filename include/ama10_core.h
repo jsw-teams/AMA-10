@@ -49,11 +49,18 @@ typedef struct {
     float *gq_norm, *dgq_norm; /* [head_dim] */
     float *gk_norm, *dgk_norm; /* [head_dim] */
 
-    /* Pre-FFN norm & SwiGLU FFN */
+    /* Pre-FFN norm & Shared SwiGLU FFN */
     float *g_norm2, *dg_norm2;
     float *w_gate, *dw_gate; /* [d_ff, D] */
     float *w_up,   *dw_up;   /* [d_ff, D] */
     float *w_down, *dw_down; /* [D, d_ff] */
+
+    /* Optional Shared + Top-K Routed Concept-MoE (2026.12.28) */
+    int    n_experts, moe_top_k, moe_d_ff;
+    float *w_router, *dw_router;                                      /* [E, D]        */
+    float *w_egate[AMA10_MAX_EXPERTS], *dw_egate[AMA10_MAX_EXPERTS];  /* [moe_d_ff, D] */
+    float *w_eup[AMA10_MAX_EXPERTS],   *dw_eup[AMA10_MAX_EXPERTS];    /* [moe_d_ff, D] */
+    float *w_edown[AMA10_MAX_EXPERTS], *dw_edown[AMA10_MAX_EXPERTS];  /* [D, moe_d_ff] */
 } AMA10Layer;
 
 typedef struct {
@@ -90,6 +97,9 @@ typedef struct {
     float *ff_gate;    /* [M, d_ff] */
     float *ff_up;      /* [M, d_ff] */
     float *ff_act;     /* [M, d_ff] silu(gate) * up */
+    float *moe_probs;  /* [M, E] router softmax probs (if n_experts > 0) */
+    int   *moe_top_e;  /* [M, K] selected Top-K expert indices           */
+    float *moe_top_w;  /* [M, K] selected Top-K gate weights             */
 } AMA10LayerCache;
 
 typedef struct {

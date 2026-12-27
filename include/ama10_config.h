@@ -5,7 +5,8 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.26"
+#define AMA10_VERSION_STR "2026.12.29"
+#define AMA10_MAX_EXPERTS 16
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,6 +82,10 @@ typedef struct {
     uint64_t seed;          /* Deterministic PRNG seed for random weight init     */
     int n_byte_dec_layers;  /* Byte-level decoder depth (1=GDN, 2=GDN+FlashGQA!)  */
     int n_byte_enc_layers;  /* Byte-level encoder depth (1=GDN, 2=GDN+FlashGQA!)  */
+    int n_experts;          /* 0=dense FFN; >0=Shared + Top-K Concept-MoE in Core */
+    int moe_top_k;          /* Active routed experts per concept chunk (e.g. 2)   */
+    int moe_d_ff;           /* Hidden width per routed expert SwiGLU (e.g. 512)   */
+    int use_inject_jepa;    /* 1=Zero-Init Closed-Loop Inject-JEPA world feedback */
 } AMA10Config;
 
 static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
@@ -100,6 +105,10 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     cfg.seed               = 20261221ULL;
     cfg.n_byte_dec_layers  = 1;
     cfg.n_byte_enc_layers  = 1;
+    cfg.n_experts          = 0;
+    cfg.moe_top_k          = 0;
+    cfg.moe_d_ff           = 0;
+    cfg.use_inject_jepa    = 0;
 
     switch (preset) {
         case AMA10_PRESET_MICRO:

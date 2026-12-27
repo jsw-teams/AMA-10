@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--top-k", type=int, default=12)
     ap.add_argument("--en-zh-frac", type=float, default=0.38)
     ap.add_argument("--extra-qa-rep", type=int, default=2, help="Upweight factor for clean warm multilingual QA")
+    ap.add_argument("--keep-all-qa", action="store_true", help="Keep 100% of Q\\nA records and sample prose proportionally")
     args = ap.parse_args()
 
     rng = random.Random(20261225)
@@ -73,23 +74,33 @@ def main():
                     extra_cnt += 1
         print(f"[T2B-KD-v2] Mixed in {extra_cnt} warm multilingual Q\\nA draws <- {args.extra_qa}", flush=True)
 
-    rem_budget = max(10000, args.max_text - len(selected_txt))
-    n_en_zh = int(rem_budget * (args.en_zh_frac * 0.5))
-    n_per_g = max(100, int((rem_budget - 2 * n_en_zh) / max(1, nl - 2)))
+    if args.keep_all_qa:
+        # Preserve 100% of native human Q\nA records (Aya + WarmQA) and sample encyclopedic/textbook prose proportionally!
+        for lid in range(nl):
+            for tb in set(qa_by_l[lid]):
+                selected_txt.append((lid, tb))
+        rem = max(10000, args.max_text - len(selected_txt))
+        all_pr = [(lid, tb) for lid in range(nl) for tb in set(pr_by_l[lid])]
+        rng.shuffle(all_pr)
+        selected_txt.extend(all_pr[:rem])
+    else:
+        rem_budget = max(10000, args.max_text - len(selected_txt))
+        n_en_zh = int(rem_budget * (args.en_zh_frac * 0.5))
+        n_per_g = max(100, int((rem_budget - 2 * n_en_zh) / max(1, nl - 2)))
 
-    for lid in range(nl):
-        qas = list(set(qa_by_l[lid]))
-        prs = list(set(pr_by_l[lid]))
-        rng.shuffle(qas)
-        rng.shuffle(prs)
-        target = n_en_zh if lid in (0, 1) else n_per_g
-        take_qa = min(len(qas), int(target * 0.50) if lid in (0, 1) else len(qas))
-        take_pr = max(0, target - take_qa)
-        chosen = qas[:take_qa] + prs[:take_pr]
-        if len(chosen) < target and len(qas) > take_qa:
-            chosen += qas[take_qa : take_qa + (target - len(chosen))]
-        for tb in chosen:
-            selected_txt.append((lid, tb))
+        for lid in range(nl):
+            qas = list(set(qa_by_l[lid]))
+            prs = list(set(pr_by_l[lid]))
+            rng.shuffle(qas)
+            rng.shuffle(prs)
+            target = n_en_zh if lid in (0, 1) else n_per_g
+            take_qa = min(len(qas), int(target * 0.50) if lid in (0, 1) else len(qas))
+            take_pr = max(0, target - take_qa)
+            chosen = qas[:take_qa] + prs[:take_pr]
+            if len(chosen) < target and len(qas) > take_qa:
+                chosen += qas[take_qa : take_qa + (target - len(chosen))]
+            for tb in chosen:
+                selected_txt.append((lid, tb))
 
     rng.shuffle(selected_txt)
     n_qa_sel = sum(1 for _, tb in selected_txt if b"\n" in tb)

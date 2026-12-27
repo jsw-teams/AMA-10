@@ -186,6 +186,26 @@ void ama10_core_init(AMA10Core *core, const AMA10Config *cfg,
         ly->dw_gate  = find_grad(params, ly->w_gate);
         ly->dw_up    = find_grad(params, ly->w_up);
         ly->dw_down  = find_grad(params, ly->w_down);
+
+        /* Optional Shared + Top-K Routed Concept-MoE experts (2026.12.28) */
+        ly->n_experts = (cfg->n_experts > 0 && cfg->n_experts <= AMA10_MAX_EXPERTS) ? cfg->n_experts : 0;
+        ly->moe_top_k = (ly->n_experts > 0) ? (cfg->moe_top_k > 0 ? cfg->moe_top_k : 2) : 0;
+        if (ly->moe_top_k > ly->n_experts) ly->moe_top_k = ly->n_experts;
+        ly->moe_d_ff  = (ly->n_experts > 0) ? (cfg->moe_d_ff > 0 ? cfg->moe_d_ff : (ly->d_ff / 2)) : 0;
+        if (ly->n_experts > 0) {
+            float std_eff = 1.0f / sqrtf((float)ly->moe_d_ff);
+            /* Router uses AdamW (is_matrix_2d=0) with small init for clean uniform initial routing */
+            ly->w_router  = ama10_param_register(params, ly->n_experts, ly->D, 0, "layer.moe_router", rng, 0.02f, 0);
+            ly->dw_router = find_grad(params, ly->w_router);
+            for (int e = 0; e < ly->n_experts; ++e) {
+                ly->w_egate[e]  = ama10_param_register(params, ly->moe_d_ff, ly->D,        1, "layer.moe_w_gate", rng, std_d, 0);
+                ly->w_eup[e]    = ama10_param_register(params, ly->moe_d_ff, ly->D,        1, "layer.moe_w_up",   rng, std_d, 0);
+                ly->w_edown[e]  = ama10_param_register(params, ly->D,        ly->moe_d_ff, 1, "layer.moe_w_down", rng, std_eff * residual_scale, 0);
+                ly->dw_egate[e] = find_grad(params, ly->w_egate[e]);
+                ly->dw_eup[e]   = find_grad(params, ly->w_eup[e]);
+                ly->dw_edown[e] = find_grad(params, ly->w_edown[e]);
+            }
+        }
     }
 }
 
@@ -244,6 +264,11 @@ static void core_cache_alloc_cpu_bufs(AMA10CoreCache *cache, const AMA10Core *co
             lc->ff_gate  = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
             lc->ff_up    = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
             lc->ff_act   = ama10_alloc_f32((size_t)max_M * (size_t)ly->d_ff);
+            if (ly->n_experts > 0) {
+                lc->moe_probs = ama10_alloc_f32((size_t)max_M * (size_t)ly->n_experts);
+                lc->moe_top_e = (int *)calloc((size_t)max_M * (size_t)ly->moe_top_k, sizeof(int));
+                lc->moe_top_w = ama10_alloc_f32((size_t)max_M * (size_t)ly->moe_top_k);
+            }
         }
     }
 }
@@ -308,6 +333,9 @@ void ama10_core_cache_free(AMA10CoreCache *cache) {
             free(lc->ff_gate);
             free(lc->ff_up);
             free(lc->ff_act);
+            free(lc->moe_probs);
+            free(lc->moe_top_e);
+            free(lc->moe_top_w);
         }
         free(cache->layer_caches);
     }
@@ -601,6 +629,160 @@ static void gqa_mixer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
     free(dk);
 }
 
+/* ---------------- Shared + Top-K Routed Concept-MoE CPU Reference ---------------- */
+
+static void moe_ffn_forward_cpu(const AMA10Layer *ly, AMA10LayerCache *lc, float *x_out, int M) {
+    int E = ly->n_experts, K = ly->moe_top_k, D = ly->D, Eff = ly->moe_d_ff;
+    if (E <= 0 || K <= 0 || M <= 0) return;
+
+    float *rlog = ama10_alloc_f32((size_t)M * (size_t)E);
+    ama10_linear_forward(rlog, lc->norm2, ly->w_router, NULL, M, D, E, 0, 0);
+
+    for (int m = 0; m < M; ++m) {
+        const float *rl = rlog + (size_t)m * E;
+        float *pr = lc->moe_probs + (size_t)m * E;
+        float mx = rl[0];
+        for (int e = 1; e < E; ++e) if (rl[e] > mx) mx = rl[e];
+        float sm = 0.0f;
+        for (int e = 0; e < E; ++e) { pr[e] = expf(rl[e] - mx); sm += pr[e]; }
+        float inv_s = 1.0f / (sm + 1e-12f);
+        for (int e = 0; e < E; ++e) pr[e] *= inv_s;
+
+        int *te = lc->moe_top_e + (size_t)m * K;
+        float *tw = lc->moe_top_w + (size_t)m * K;
+        for (int k = 0; k < K; ++k) {
+            int best = -1;
+            float bv = -1e30f;
+            for (int e = 0; e < E; ++e) {
+                int used = 0;
+                for (int j = 0; j < k; ++j) if (te[j] == e) used = 1;
+                if (!used && pr[e] > bv) { bv = pr[e]; best = e; }
+            }
+            te[k] = best;
+            tw[k] = bv;
+        }
+    }
+    free(rlog);
+
+    int *ids = (int *)malloc((size_t)M * sizeof(int));
+    float *ws = ama10_alloc_f32((size_t)M);
+    float *xe = ama10_alloc_f32((size_t)M * (size_t)D);
+    float *eg = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *eu = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *ea = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *ey = ama10_alloc_f32((size_t)M * (size_t)D);
+
+    for (int e = 0; e < E; ++e) {
+        int Me = 0;
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                if (lc->moe_top_e[(size_t)m * K + k] == e) {
+                    ids[Me] = m;
+                    ws[Me]  = lc->moe_top_w[(size_t)m * K + k];
+                    memcpy(xe + (size_t)Me * D, lc->norm2 + (size_t)m * D, (size_t)D * sizeof(float));
+                    Me++;
+                    break;
+                }
+            }
+        }
+        if (Me == 0) continue;
+        ama10_linear_forward(eg, xe, ly->w_egate[e], NULL, Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        ama10_linear_forward(eu, xe, ly->w_eup[e],   NULL, Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        size_t meff = (size_t)Me * (size_t)Eff;
+        for (size_t i = 0; i < meff; ++i) ea[i] = ama10_silu(eg[i]) * eu[i];
+        ama10_linear_forward(ey, ea, ly->w_edown[e], NULL, Me, Eff, D, ly->use_qat, ly->use_hadamard);
+        for (int i = 0; i < Me; ++i) {
+            float g = ws[i];
+            float *dst = x_out + (size_t)ids[i] * D;
+            const float *src = ey + (size_t)i * D;
+            core_axpy_f32(dst, src, g, D);
+        }
+    }
+    free(ids); free(ws); free(xe); free(eg); free(eu); free(ea); free(ey);
+}
+
+static void moe_ffn_backward_cpu(const AMA10Layer *ly, const AMA10LayerCache *lc,
+                                 const float *dx_out, float *dnorm2, int M) {
+    int E = ly->n_experts, K = ly->moe_top_k, D = ly->D, Eff = ly->moe_d_ff;
+    if (E <= 0 || K <= 0 || M <= 0) return;
+
+    float *dp    = ama10_alloc_f32((size_t)M * (size_t)E);
+    float *drlog = ama10_alloc_f32((size_t)M * (size_t)E);
+    int   *ids   = (int *)malloc((size_t)M * sizeof(int));
+    float *ws    = ama10_alloc_f32((size_t)M);
+    float *xe    = ama10_alloc_f32((size_t)M * (size_t)D);
+    float *eg    = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *eu    = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *ea    = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *ey    = ama10_alloc_f32((size_t)M * (size_t)D);
+    float *sdy   = ama10_alloc_f32((size_t)M * (size_t)D);
+    float *dea   = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *deg   = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *deu   = ama10_alloc_f32((size_t)M * (size_t)Eff);
+    float *dxe   = ama10_alloc_f32((size_t)M * (size_t)D);
+
+    for (int e = 0; e < E; ++e) {
+        int Me = 0;
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                if (lc->moe_top_e[(size_t)m * K + k] == e) {
+                    ids[Me] = m;
+                    ws[Me]  = lc->moe_top_w[(size_t)m * K + k];
+                    memcpy(xe + (size_t)Me * D, lc->norm2 + (size_t)m * D, (size_t)D * sizeof(float));
+                    Me++;
+                    break;
+                }
+            }
+        }
+        if (Me == 0) continue;
+        ama10_linear_forward(eg, xe, ly->w_egate[e], NULL, Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        ama10_linear_forward(eu, xe, ly->w_eup[e],   NULL, Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        size_t meff = (size_t)Me * (size_t)Eff;
+        for (size_t i = 0; i < meff; ++i) ea[i] = ama10_silu(eg[i]) * eu[i];
+        ama10_linear_forward(ey, ea, ly->w_edown[e], NULL, Me, Eff, D, ly->use_qat, ly->use_hadamard);
+
+        for (int i = 0; i < Me; ++i) {
+            int m = ids[i];
+            const float *dym = dx_out + (size_t)m * D;
+            const float *eyi = ey + (size_t)i * D;
+            dp[(size_t)m * E + e] += core_dot_f32(dym, eyi, D);
+            float g = ws[i];
+            float *sd = sdy + (size_t)i * D;
+            for (int d = 0; d < D; ++d) sd[d] = g * dym[d];
+        }
+
+        ama10_zero_f32(dea, meff);
+        ama10_linear_backward(dea, ly->dw_edown[e], NULL, sdy, ea, ly->w_edown[e], Me, Eff, D, ly->use_qat, ly->use_hadamard);
+        for (size_t i = 0; i < meff; ++i) {
+            float g = eg[i], u = eu[i];
+            deg[i] = dea[i] * u * ama10_silu_grad(g);
+            deu[i] = dea[i] * ama10_silu(g);
+        }
+        ama10_zero_f32(dxe, (size_t)Me * (size_t)D);
+        ama10_linear_backward(dxe, ly->dw_egate[e], NULL, deg, xe, ly->w_egate[e], Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        ama10_linear_backward(dxe, ly->dw_eup[e],   NULL, deu, xe, ly->w_eup[e],   Me, D, Eff, ly->use_qat, ly->use_hadamard);
+        for (int i = 0; i < Me; ++i) {
+            float *dst = dnorm2 + (size_t)ids[i] * D;
+            const float *src = dxe + (size_t)i * D;
+            core_axpy_f32(dst, src, 1.0f, D);
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        const float *pr = lc->moe_probs + (size_t)m * E;
+        const float *dpm = dp + (size_t)m * E;
+        float *dr = drlog + (size_t)m * E;
+        float dot = 0.0f;
+        for (int e = 0; e < E; ++e) dot += pr[e] * dpm[e];
+        for (int e = 0; e < E; ++e) dr[e] = pr[e] * (dpm[e] - dot);
+    }
+    ama10_linear_backward(dnorm2, ly->dw_router, NULL, drlog, lc->norm2, ly->w_router, M, D, E, 0, 0);
+
+    free(dp); free(drlog); free(ids); free(ws); free(xe);
+    free(eg); free(eu); free(ea); free(ey); free(sdy);
+    free(dea); free(deg); free(deu); free(dxe);
+}
+
 /* ---------------- Single Layer Forward & Backward ---------------- */
 
 static void layer_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
@@ -620,7 +802,7 @@ static void layer_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
     ama10_linear_forward(lc->post_mix, lc->mix_out, ly->wo, NULL, M, D, D, ly->use_qat, ly->use_hadamard);
     for (size_t i = 0; i < MD; ++i) lc->post_mix[i] += lc->x_in[i];
 
-    /* SwiGLU FFN */
+    /* Shared SwiGLU FFN + Optional Top-K Routed Concept-MoE */
     ama10_rmsnorm_forward(lc->norm2, lc->rstd2, lc->post_mix, ly->g_norm2, M, D, 1e-5f);
     ama10_linear_forward(lc->ff_gate, lc->norm2, ly->w_gate, NULL, M, D, d_ff, ly->use_qat, ly->use_hadamard);
     ama10_linear_forward(lc->ff_up,   lc->norm2, ly->w_up,   NULL, M, D, d_ff, ly->use_qat, ly->use_hadamard);
@@ -631,6 +813,7 @@ static void layer_forward(const AMA10Layer *ly, AMA10LayerCache *lc,
 
     ama10_linear_forward(x_out, lc->ff_act, ly->w_down, NULL, M, d_ff, D, ly->use_qat, ly->use_hadamard);
     for (size_t i = 0; i < MD; ++i) x_out[i] += lc->post_mix[i];
+    if (ly->n_experts > 0) moe_ffn_forward_cpu(ly, lc, x_out, M);
 }
 
 static void layer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
@@ -662,6 +845,7 @@ static void layer_backward(const AMA10Layer *ly, const AMA10LayerCache *lc,
                           M, D, d_ff, ly->use_qat, ly->use_hadamard);
     ama10_linear_backward(dnorm2, ly->dw_up,   NULL, dff_up,   lc->norm2, ly->w_up,
                           M, D, d_ff, ly->use_qat, ly->use_hadamard);
+    if (ly->n_experts > 0) moe_ffn_backward_cpu(ly, lc, dx_out, dnorm2, M);
     ama10_rmsnorm_backward(dpost_mix, ly->dg_norm2, dnorm2, lc->post_mix, ly->g_norm2, lc->rstd2, M, D);
 
     memcpy(dx_in, dpost_mix, MD * sizeof(float));
@@ -1165,6 +1349,7 @@ static void layer_forward_batched(const AMA10Layer *ly, AMA10LayerCache *lc,
 
     ama10_linear_forward(x_out, lc->ff_act, ly->w_down, NULL, M_total, d_ff, D, ly->use_qat, ly->use_hadamard);
     for (size_t i = 0; i < MD; ++i) x_out[i] += lc->post_mix[i];
+    if (ly->n_experts > 0) moe_ffn_forward_cpu(ly, lc, x_out, M_total);
 }
 
 static void layer_backward_batched(const AMA10Layer *ly, const AMA10LayerCache *lc,
@@ -1198,6 +1383,7 @@ static void layer_backward_batched(const AMA10Layer *ly, const AMA10LayerCache *
                           M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
     ama10_linear_backward(dnorm2, ly->dw_up,   NULL, dff_up,   lc->norm2, ly->w_up,
                           M_total, D, d_ff, ly->use_qat, ly->use_hadamard);
+    if (ly->n_experts > 0) moe_ffn_backward_cpu(ly, lc, dx_out, dnorm2, M_total);
     ama10_rmsnorm_backward(dpost_mix, ly->dg_norm2, dnorm2, lc->post_mix, ly->g_norm2, lc->rstd2, M_total, D);
 
     memcpy(dx_in, dpost_mix, MD * sizeof(float));

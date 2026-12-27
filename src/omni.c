@@ -336,6 +336,9 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     bcfg_enc.n_core_layers   = (cfg->n_byte_enc_layers >= 1) ? cfg->n_byte_enc_layers : 1;
     bcfg_enc.recurrent_steps = 1;
     bcfg_enc.use_psdc        = 0;
+    bcfg_enc.n_experts       = 0; /* Keep byte U-Net lean & dense; Concept-MoE lives in Core! */
+    bcfg_enc.moe_top_k       = 0;
+    bcfg_enc.moe_d_ff        = 0;
     m->cfg.n_byte_enc_layers = bcfg_enc.n_core_layers;
 
     AMA10Config bcfg_dec = bcfg_enc;
@@ -355,6 +358,13 @@ void ama10_model_init(AMA10Model *m, const AMA10Config *cfg) {
     m->dw_mtp2 = find_grad(&m->params, m->w_mtp2);
     m->dw_mtp3 = find_grad(&m->params, m->w_mtp3);
     m->dw_jepa = find_grad(&m->params, m->w_jepa);
+    if (cfg->use_inject_jepa) {
+        m->w_jepa_inj  = ama10_param_register(&m->params, D, D, 1, "omni.w_jepa_inj", &m->rng, 0.02f, 0);
+        m->alpha_jepa  = ama10_param_register(&m->params, 1, 1, 0, "omni.alpha_jepa", &m->rng, 0.0f,  0);
+        m->alpha_jepa[0] = 0.0f; /* Exact 0.00e+00 step-0 function preservation! */
+        m->dw_jepa_inj = find_grad(&m->params, m->w_jepa_inj);
+        m->dalpha_jepa = find_grad(&m->params, m->alpha_jepa);
+    }
 
     flow_head_init(&m->vis_flow, Pv, D, cfg->flow_hidden_dim,
                    cfg->use_qat_ternary, cfg->use_hadamard_quest,
@@ -442,6 +452,14 @@ static void rebind_core_weights(AMA10Core *wc, const AMA10ParamList *mp, const A
         ly->w_gate  = rebind_data(mp, wp, ly->w_gate);
         ly->w_up    = rebind_data(mp, wp, ly->w_up);
         ly->w_down  = rebind_data(mp, wp, ly->w_down);
+        if (ly->n_experts > 0) {
+            ly->w_router = rebind_data(mp, wp, ly->w_router);
+            for (int e = 0; e < ly->n_experts; ++e) {
+                ly->w_egate[e] = rebind_data(mp, wp, ly->w_egate[e]);
+                ly->w_eup[e]   = rebind_data(mp, wp, ly->w_eup[e]);
+                ly->w_edown[e] = rebind_data(mp, wp, ly->w_edown[e]);
+            }
+        }
     }
 }
 
@@ -449,6 +467,7 @@ static int is_batched_worker_param(const char *name) {
     if (!name) return 1;
     if (strncmp(name, "core.", 5) == 0 || strncmp(name, "layer.", 6) == 0) return 0;
     if (strcmp(name, "omni.w_lm") == 0 || strcmp(name, "omni.w_mtp2") == 0 || strcmp(name, "omni.w_mtp3") == 0) return 0;
+    if (strcmp(name, "omni.w_jepa_inj") == 0 || strcmp(name, "omni.alpha_jepa") == 0) return 0;
     return 1;
 }
 
@@ -470,6 +489,8 @@ void ama10_worker_init(AMA10Model *worker, const AMA10Model *master) {
     worker->w_mtp2     = rebind_data(&master->params, &worker->params, worker->w_mtp2);
     worker->w_mtp3     = rebind_data(&master->params, &worker->params, worker->w_mtp3);
     worker->w_jepa     = rebind_data(&master->params, &worker->params, worker->w_jepa);
+    if (worker->w_jepa_inj) worker->w_jepa_inj = rebind_data(&master->params, &worker->params, worker->w_jepa_inj);
+    if (worker->alpha_jepa) worker->alpha_jepa = rebind_data(&master->params, &worker->params, worker->alpha_jepa);
 
     worker->chunker.w_lconv = rebind_data(&master->params, &worker->params, worker->chunker.w_lconv);
     worker->chunker.b_lconv = rebind_data(&master->params, &worker->params, worker->chunker.b_lconv);
@@ -622,12 +643,31 @@ static void copy_layer_weights(AMA10Layer *dst, const AMA10Layer *src) {
             }
         }
     }
+    /* Shared + Top-K Concept-MoE copy or bit-exact Sparse Upcycling (zero-init w_edown!) */
+    if (dst->n_experts > 0) {
+        if (src->n_experts == dst->n_experts && src->moe_d_ff == dst->moe_d_ff) {
+            memcpy(dst->w_router, src->w_router, (size_t)dst->n_experts * (size_t)D * sizeof(float));
+            for (int e = 0; e < dst->n_experts; ++e) {
+                memcpy(dst->w_egate[e], src->w_egate[e], (size_t)dst->moe_d_ff * (size_t)D * sizeof(float));
+                memcpy(dst->w_eup[e],   src->w_eup[e],   (size_t)dst->moe_d_ff * (size_t)D * sizeof(float));
+                memcpy(dst->w_edown[e], src->w_edown[e], (size_t)D * (size_t)dst->moe_d_ff * sizeof(float));
+            }
+        } else {
+            /* Function-Preserving Sparse Upcycling: zero w_edown -> step-0 output is BIT-EXACT 0.00e+00! */
+            for (int e = 0; e < dst->n_experts; ++e) {
+                ama10_zero_f32(dst->w_edown[e], (size_t)D * (size_t)dst->moe_d_ff);
+            }
+        }
+    }
 }
 
 static void zero_layer_residual_outs(AMA10Layer *ly) {
     /* Exact Identity Initialization: post_mix = x + 0 = x, out = post_mix + 0 = x! */
     ama10_zero_f32(ly->wo,     (size_t)ly->D * (size_t)ly->D);
     ama10_zero_f32(ly->w_down, (size_t)ly->D * (size_t)ly->d_ff);
+    for (int e = 0; e < ly->n_experts; ++e) {
+        ama10_zero_f32(ly->w_edown[e], (size_t)ly->D * (size_t)ly->moe_d_ff);
+    }
 }
 
 static void copy_core_norms(AMA10Core *dst, const AMA10Core *src) {
@@ -652,9 +692,10 @@ static void copy_flow_head(AMA10FlowHead *dst, const AMA10FlowHead *src) {
     memcpy(dst->b2,      src->b2,      (size_t)P * sizeof(float));
 }
 
-int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
-                                int new_core_layers, int new_byte_enc_layers,
-                                int new_byte_dec_layers, int new_d_ff) {
+int ama10_model_upcycle_moe(AMA10Model *dst, const AMA10Model *src,
+                            int new_core_layers, int new_byte_enc_layers,
+                            int new_byte_dec_layers, int new_d_ff,
+                            int n_experts, int moe_top_k, int moe_d_ff) {
     if (new_core_layers < src->cfg.n_core_layers) return -1;
     int old_benc = (src->cfg.n_byte_enc_layers >= 1) ? src->cfg.n_byte_enc_layers : 1;
     int old_bdec = (src->cfg.n_byte_dec_layers >= 1) ? src->cfg.n_byte_dec_layers : 1;
@@ -667,6 +708,11 @@ int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
     cfg.n_byte_enc_layers = new_byte_enc_layers;
     cfg.n_byte_dec_layers = new_byte_dec_layers;
     cfg.d_ff              = new_d_ff;
+    if (n_experts > 0) {
+        cfg.n_experts = n_experts;
+        cfg.moe_top_k = moe_top_k > 0 ? moe_top_k : 2;
+        cfg.moe_d_ff  = moe_d_ff  > 0 ? moe_d_ff  : 512;
+    }
     cfg.seed              = src->cfg.seed ^ 0xA1A10ULL;
     ama10_model_init(dst, &cfg);
 
@@ -694,6 +740,10 @@ int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
     memcpy(dst->w_mtp2, src->w_mtp2, (size_t)V * (size_t)D * sizeof(float));
     memcpy(dst->w_mtp3, src->w_mtp3, (size_t)V * (size_t)D * sizeof(float));
     memcpy(dst->w_jepa, src->w_jepa, (size_t)D * (size_t)D * sizeof(float));
+    if (dst->w_jepa_inj && src->w_jepa_inj) {
+        memcpy(dst->w_jepa_inj, src->w_jepa_inj, (size_t)D * (size_t)D * sizeof(float));
+        dst->alpha_jepa[0] = src->alpha_jepa[0];
+    }
     copy_flow_head(&dst->vis_flow,   &src->vis_flow);
     copy_flow_head(&dst->aud_flow,   &src->aud_flow);
     copy_flow_head(&dst->geo3d_flow, &src->geo3d_flow);
@@ -755,11 +805,87 @@ int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
     return 0;
 }
 
+int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
+                                int new_core_layers, int new_byte_enc_layers,
+                                int new_byte_dec_layers, int new_d_ff) {
+    return ama10_model_upcycle_moe(dst, src, new_core_layers, new_byte_enc_layers,
+                                   new_byte_dec_layers, new_d_ff,
+                                   src->cfg.n_experts, src->cfg.moe_top_k, src->cfg.moe_d_ff);
+}
+
 int ama10_model_upcycle_from(AMA10Model *dst, const AMA10Model *src,
                              int new_core_layers, int new_byte_dec_layers) {
     int old_benc = (src->cfg.n_byte_enc_layers >= 1) ? src->cfg.n_byte_enc_layers : 1;
     return ama10_model_upcycle_from_ex(dst, src, new_core_layers, old_benc,
                                        new_byte_dec_layers, src->cfg.d_ff);
+}
+
+int ama10_model_upcycle_hq(AMA10Model *dst, const AMA10Model *src,
+                           int new_vis_dim, int new_aud_dim, int enable_inject_jepa) {
+    AMA10Config cfg = src->cfg;
+    if (new_vis_dim > 0) cfg.vision_patch_dim = new_vis_dim;
+    if (new_aud_dim > 0) cfg.audio_frame_dim  = new_aud_dim;
+    if (enable_inject_jepa) cfg.use_inject_jepa = 1;
+    cfg.seed = src->cfg.seed ^ 0x20261229ULL;
+    ama10_model_init(dst, &cfg);
+
+    int D = cfg.d_model, V = cfg.vocab_size, P3d = cfg.geo3d_patch_dim;
+    memcpy(dst->embed_byte, src->embed_byte, (size_t)V * (size_t)D * sizeof(float));
+    if (dst->embed_ng2 && src->embed_ng2) {
+        memcpy(dst->embed_ng2, src->embed_ng2, (size_t)cfg.ngram2_buckets * (size_t)D * sizeof(float));
+    }
+    if (dst->embed_ng3 && src->embed_ng3) {
+        memcpy(dst->embed_ng3, src->embed_ng3, (size_t)cfg.ngram3_buckets * (size_t)D * sizeof(float));
+    }
+    memcpy(dst->embed_mod,  src->embed_mod,  (size_t)AMA10_NUM_MODS * (size_t)D * sizeof(float));
+    memcpy(dst->embed_role, src->embed_role, (size_t)4 * (size_t)D * sizeof(float));
+    if (cfg.vision_patch_dim == src->cfg.vision_patch_dim) {
+        memcpy(dst->w_vis_in, src->w_vis_in, (size_t)D * (size_t)cfg.vision_patch_dim * sizeof(float));
+        memcpy(dst->b_vis_in, src->b_vis_in, (size_t)D * sizeof(float));
+        copy_flow_head(&dst->vis_flow, &src->vis_flow);
+    }
+    if (cfg.audio_frame_dim == src->cfg.audio_frame_dim) {
+        memcpy(dst->w_aud_in, src->w_aud_in, (size_t)D * (size_t)cfg.audio_frame_dim * sizeof(float));
+        memcpy(dst->b_aud_in, src->b_aud_in, (size_t)D * sizeof(float));
+        copy_flow_head(&dst->aud_flow, &src->aud_flow);
+    }
+    memcpy(dst->w_3d_in, src->w_3d_in, (size_t)D * (size_t)P3d * sizeof(float));
+    memcpy(dst->b_3d_in, src->b_3d_in, (size_t)D * sizeof(float));
+    copy_flow_head(&dst->geo3d_flow, &src->geo3d_flow);
+
+    memcpy(dst->w_lm,   src->w_lm,   (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_mtp2, src->w_mtp2, (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_mtp3, src->w_mtp3, (size_t)V * (size_t)D * sizeof(float));
+    memcpy(dst->w_jepa, src->w_jepa, (size_t)D * (size_t)D * sizeof(float));
+    if (dst->w_jepa_inj && src->w_jepa_inj) {
+        memcpy(dst->w_jepa_inj, src->w_jepa_inj, (size_t)D * (size_t)D * sizeof(float));
+        dst->alpha_jepa[0] = src->alpha_jepa[0];
+    }
+
+    memcpy(dst->chunker.w_lconv, src->chunker.w_lconv, (size_t)D * 6 * sizeof(float));
+    memcpy(dst->chunker.b_lconv, src->chunker.b_lconv, (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_q,     src->chunker.w_q,     (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_k,     src->chunker.w_k,     (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.w_dec,   src->chunker.w_dec,   (size_t)D * (size_t)D * sizeof(float));
+    memcpy(dst->chunker.g_fuse,  src->chunker.g_fuse,  (size_t)D * sizeof(float));
+    if (dst->chunker.use_psdc && src->chunker.use_psdc) {
+        memcpy(dst->chunker.w_pred,   src->chunker.w_pred,   (size_t)D * 2 * sizeof(float));
+        memcpy(dst->chunker.b_pred,   src->chunker.b_pred,   (size_t)D * sizeof(float));
+        dst->chunker.gamma_s[0]    = src->chunker.gamma_s[0];
+        dst->chunker.gamma_c[0]    = src->chunker.gamma_c[0];
+        memcpy(dst->chunker.beta_mod, src->chunker.beta_mod, (size_t)AMA10_NUM_MODS * sizeof(float));
+        memcpy(dst->chunker.w_sgate,  src->chunker.w_sgate,  (size_t)D * sizeof(float));
+        memcpy(dst->chunker.b_sgate,  src->chunker.b_sgate,  (size_t)D * sizeof(float));
+        dst->chunker.alpha_pool[0] = src->chunker.alpha_pool[0];
+    }
+
+    copy_core_norms(&dst->byte_enc, &src->byte_enc);
+    for (int l = 0; l < src->byte_enc.n_layers; ++l) copy_layer_weights(&dst->byte_enc.layers[l], &src->byte_enc.layers[l]);
+    copy_core_norms(&dst->core, &src->core);
+    for (int l = 0; l < src->core.n_layers; ++l) copy_layer_weights(&dst->core.layers[l], &src->core.layers[l]);
+    copy_core_norms(&dst->byte_dec, &src->byte_dec);
+    for (int l = 0; l < src->byte_dec.n_layers; ++l) copy_layer_weights(&dst->byte_dec.layers[l], &src->byte_dec.layers[l]);
+    return 0;
 }
 
 void ama10_model_print_summary(const AMA10Model *m) {
@@ -780,6 +906,10 @@ void ama10_model_print_summary(const AMA10Model *m) {
            m->cfg.n_core_layers, m->cfg.recurrent_steps,
            m->cfg.n_byte_enc_layers >= 1 ? m->cfg.n_byte_enc_layers : 1,
            m->cfg.n_byte_dec_layers >= 1 ? m->cfg.n_byte_dec_layers : 1);
+    if (m->cfg.n_experts > 0) {
+        printf("  Concept-MoE: Shared(%d) + Top-%d of %d Routed Experts (d_ff_exp=%d) per Core layer!\n",
+               m->cfg.d_ff, m->cfg.moe_top_k, m->cfg.n_experts, m->cfg.moe_d_ff);
+    }
     printf("  Omni streams: UTF-8(vocab=%d) | Vision(%d) | Audio(%d) | 3D-XYZRGB(%d)\n",
            m->cfg.vocab_size, m->cfg.vision_patch_dim, m->cfg.audio_frame_dim, m->cfg.geo3d_patch_dim);
     printf("  Dynamic Chunking (%s) target ratio: %.2f | QAT b1.58=%d | QuEST FWHT=%d\n",
@@ -956,8 +1086,27 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
     ama10_core_forward(&m->core, &m->core_cache, m->chunk_cache.z_chunk,
                        m->z_core_out, M, recurrent_steps);
 
+    /* 3B. Optional Zero-Init Closed-Loop Inject-JEPA World Feedback (2026.12.29) */
+    int use_ijepa = (m->cfg.use_inject_jepa && m->w_jepa_inj && m->alpha_jepa && M > 0) ? 1 : 0;
+    float *ij_raw  = NULL, *ij_n = NULL, *ij_inv = NULL, *ij_proj = NULL, *z_dec_in = m->z_core_out;
+    float ij_sa = 0.0f;
+    if (use_ijepa) {
+        ij_raw   = ama10_alloc_f32((size_t)M * (size_t)D);
+        ij_n     = ama10_alloc_f32((size_t)M * (size_t)D);
+        ij_inv   = ama10_alloc_f32((size_t)M);
+        ij_proj  = ama10_alloc_f32((size_t)M * (size_t)D);
+        z_dec_in = ama10_alloc_f32((size_t)M * (size_t)D);
+        ama10_linear_forward(ij_raw, m->z_core_out, m->w_jepa, NULL, M, D, D, 0, 0);
+        ama10_l2norm_forward(ij_n, ij_inv, ij_raw, M, D, 1e-6f);
+        ama10_linear_forward(ij_proj, ij_n, m->w_jepa_inj, NULL, M, D, D, 0, 0);
+        ij_sa = tanhf(m->alpha_jepa[0]);
+        for (size_t i = 0; i < (size_t)M * (size_t)D; ++i) {
+            z_dec_in[i] = m->z_core_out[i] + ij_sa * ij_proj[i];
+        }
+    }
+
     /* 4. Causal EMA Dechunking (M -> T) -> Nonlinear Byte-GDN Decoder (T) */
-    ama10_chunker_decode(&m->chunker, &m->chunk_cache, m->z_core_out, m->u_dec_buf);
+    ama10_chunker_decode(&m->chunker, &m->chunk_cache, z_dec_in, m->u_dec_buf);
     ama10_core_forward(&m->byte_dec, &m->byte_dec_cache, m->u_dec_buf, m->o_out_buf, T, 1);
 
     /* 5A. Autoregressive UTF-8 Byte Head (t+1) + Multi-Horizon Byte Planning (MTP-3: t+2, t+3) */
@@ -1042,8 +1191,9 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
             for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(frng);
             if (use_vdct) ama10_vision_patch_to_dct(item->vis_target + (size_t)t * Pv, vt_spec, vside);
             else memcpy(vt_spec, item->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
-            int p1 = vis_raster_left_idx(v_p, 4);
-            int p2 = vis_raster_top_idx(v_p, 4);
+            int vgw = (Pv >= 192) ? 16 : 4;
+            int p1 = vis_raster_left_idx(v_p, vgw);
+            int p2 = vis_raster_top_idx(v_p, vgw);
             int t1 = v_start + p1 + 1;
             int t2 = v_start + p2 + 1;
             const float *prev_vs  = (p1 >= 0 && t1 >= 0 && t1 < T && item->mod &&
@@ -1162,10 +1312,31 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
         float *dx_in       = ama10_alloc_f32((size_t)T * (size_t)D);
 
         ama10_core_backward(&m->byte_dec, &m->byte_dec_cache, m->u_dec_buf, do_out, du_dec);
-        ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, m->z_core_out,
-                                      du_dec, dz_core_out, de_local, ddelta, dp_accum);
+        float *dz_dec_in = use_ijepa ? ama10_alloc_f32((size_t)M * (size_t)D) : dz_core_out;
+        ama10_chunker_decode_backward(&m->chunker, &m->chunk_cache, z_dec_in,
+                                      du_dec, dz_dec_in, de_local, ddelta, dp_accum);
 
-        if (jepa_pairs > 0) {
+        if (use_ijepa) {
+            size_t MD = (size_t)M * (size_t)D;
+            memcpy(dz_core_out, dz_dec_in, MD * sizeof(float));
+            double dot_a = 0.0;
+            float *d_proj = ama10_alloc_f32(MD);
+            float *dj_n_all = ama10_alloc_f32(MD);
+            float *dj_raw_all = ama10_alloc_f32(MD);
+            for (size_t i = 0; i < MD; ++i) {
+                dot_a += (double)dz_dec_in[i] * (double)ij_proj[i];
+                d_proj[i] = ij_sa * dz_dec_in[i];
+            }
+            m->dalpha_jepa[0] += (float)((1.0 - (double)ij_sa * (double)ij_sa) * dot_a);
+            ama10_linear_backward(dj_n_all, m->dw_jepa_inj, NULL, d_proj, ij_n, m->w_jepa_inj, M, D, D, 0, 0);
+            if (jepa_pairs > 0) {
+                float jscale = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
+                for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dj_n_all[i] += jscale * jepa_tgt_n[i];
+            }
+            ama10_l2norm_backward(dj_raw_all, dj_n_all, ij_n, ij_inv, M, D);
+            ama10_linear_backward(dz_core_out, m->dw_jepa, NULL, dj_raw_all, m->z_core_out, m->w_jepa, M, D, D, 0, 0);
+            free(d_proj); free(dj_n_all); free(dj_raw_all); free(dz_dec_in);
+        } else if (jepa_pairs > 0) {
             float *dj_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
             float *dj_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
             float jscale  = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
@@ -1242,6 +1413,7 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
     free(jepa_pred_n);
     free(jepa_pred_inv);
     free(jepa_tgt_n);
+    if (use_ijepa) { free(ij_raw); free(ij_n); free(ij_inv); free(ij_proj); free(z_dec_in); }
     free(do_out);
     free(dlogits);
     return rep;
@@ -1450,13 +1622,32 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
     if (prof) tp3 = omp_get_wtime();
 #endif
 
+    /* Stage 2B: Optional Zero-Init Closed-Loop Inject-JEPA Batched Feedback (2026.12.29) */
+    int use_ijepa = (m->cfg.use_inject_jepa && m->w_jepa_inj && m->alpha_jepa && M_total > 0) ? 1 : 0;
+    float *ij_raw_cat = NULL, *ij_n_cat = NULL, *ij_inv_cat = NULL, *ij_proj_cat = NULL;
+    float *z_dec_cat = ws->z_core_cat;
+    float ij_sa = 0.0f;
+    if (use_ijepa) {
+        size_t MDt = (size_t)M_total * (size_t)D;
+        ij_raw_cat  = ama10_alloc_f32(MDt);
+        ij_n_cat    = ama10_alloc_f32(MDt);
+        ij_inv_cat  = ama10_alloc_f32((size_t)M_total);
+        ij_proj_cat = ama10_alloc_f32(MDt);
+        z_dec_cat   = ama10_alloc_f32(MDt);
+        ama10_linear_forward(ij_raw_cat, ws->z_core_cat, m->w_jepa, NULL, M_total, D, D, 0, 0);
+        ama10_l2norm_forward(ij_n_cat, ij_inv_cat, ij_raw_cat, M_total, D, 1e-6f);
+        ama10_linear_forward(ij_proj_cat, ij_n_cat, m->w_jepa_inj, NULL, M_total, D, D, 0, 0);
+        ij_sa = tanhf(m->alpha_jepa[0]);
+        for (size_t i = 0; i < MDt; ++i) z_dec_cat[i] = ws->z_core_cat[i] + ij_sa * ij_proj_cat[i];
+    }
+
     /* Stage 3A: Parallel EMA Dechunking -> Stage 3B: Batched RTX 4050 GPU Byte-GDN Decoder */
 #ifdef AMA10_USE_OPENMP
     #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
 #endif
     for (b = 0; b < B; ++b) {
         ama10_chunker_decode(&m->chunker, &ws->chunk_caches[b],
-                             ws->z_core_cat + (size_t)M_offsets[b] * D,
+                             z_dec_cat      + (size_t)M_offsets[b] * D,
                              ws->u_dec_cat  + (size_t)T_offsets[b] * D);
     }
     ama10_core_forward_batched(&m->byte_dec, &ws->byte_dec_cache, ws->u_dec_cat, ws->o_out_cat,
@@ -1687,6 +1878,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                                     do_out_cat, du_dec_cat, T_list, T_offsets, B, T_total);
 
         /* 5B. Parallel Dechunk Backward + JEPA Backward across B items */
+        float *dz_dec_cat = use_ijepa ? ama10_alloc_f32((size_t)M_total * (size_t)D) : dz_core_cat;
 #ifdef AMA10_USE_OPENMP
         #pragma omp parallel for num_threads(n_workers) schedule(dynamic) if(B > 1)
 #endif
@@ -1700,35 +1892,68 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
             int Mb   = M_list[b];
             int toff = T_offsets[b];
             int moff = M_offsets[b];
+            const float *zdec_b  = z_dec_cat      + (size_t)moff * D;
             const float *zcore_b = ws->z_core_cat + (size_t)moff * D;
-            float       *dzc_b   = dz_core_cat    + (size_t)moff * D;
+            float       *dzd_b   = dz_dec_cat     + (size_t)moff * D;
 
-            ama10_chunker_decode_backward(&wk->chunker, &ws->chunk_caches[b], zcore_b,
+            ama10_chunker_decode_backward(&wk->chunker, &ws->chunk_caches[b], zdec_b,
                                           du_dec_cat + (size_t)toff * D,
-                                          dzc_b,
+                                          dzd_b,
                                           de_local_cat + (size_t)toff * D,
                                           ddelta_cat   + (size_t)toff * D,
                                           dp_accum_cat + (size_t)toff);
 
-            int jepa_pairs = (Mb > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (Mb - 1) : 0;
-            if (jepa_pairs > 0) {
-                float *jp_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
-                float *jp_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
-                float *jp_inv = ama10_alloc_f32((size_t)jepa_pairs);
-                float *jt_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
-                float *dj_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
-                float *dj_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+            if (!use_ijepa) {
+                int jepa_pairs = (Mb > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (Mb - 1) : 0;
+                if (jepa_pairs > 0) {
+                    float *jp_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                    float *jp_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                    float *jp_inv = ama10_alloc_f32((size_t)jepa_pairs);
+                    float *jt_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                    float *dj_n   = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                    float *dj_raw = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
 
-                ama10_linear_forward(jp_raw, zcore_b, m->w_jepa, NULL, jepa_pairs, D, D, 0, 0);
-                ama10_l2norm_forward(jp_n, jp_inv, jp_raw, jepa_pairs, D, 1e-6f);
-                ama10_l2norm_forward(jt_n, NULL, ws->chunk_caches[b].z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
-                float jscale = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
-                for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dj_n[i] = jscale * jt_n[i];
-                ama10_l2norm_backward(dj_raw, dj_n, jp_n, jp_inv, jepa_pairs, D);
-                ama10_linear_backward(dzc_b, wk->dw_jepa, NULL, dj_raw, zcore_b, m->w_jepa,
-                                      jepa_pairs, D, D, 0, 0);
-                free(jp_raw); free(jp_n); free(jp_inv); free(jt_n); free(dj_n); free(dj_raw);
+                    ama10_linear_forward(jp_raw, zcore_b, m->w_jepa, NULL, jepa_pairs, D, D, 0, 0);
+                    ama10_l2norm_forward(jp_n, jp_inv, jp_raw, jepa_pairs, D, 1e-6f);
+                    ama10_l2norm_forward(jt_n, NULL, ws->chunk_caches[b].z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
+                    float jscale = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
+                    for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dj_n[i] = jscale * jt_n[i];
+                    ama10_l2norm_backward(dj_raw, dj_n, jp_n, jp_inv, jepa_pairs, D);
+                    ama10_linear_backward(dzd_b, wk->dw_jepa, NULL, dj_raw, zcore_b, m->w_jepa,
+                                          jepa_pairs, D, D, 0, 0);
+                    free(jp_raw); free(jp_n); free(jp_inv); free(jt_n); free(dj_n); free(dj_raw);
+                }
             }
+        }
+        if (use_ijepa) {
+            size_t MDt = (size_t)M_total * (size_t)D;
+            memcpy(dz_core_cat, dz_dec_cat, MDt * sizeof(float));
+            double dot_a = 0.0;
+            float *d_proj     = ama10_alloc_f32(MDt);
+            float *dj_n_all   = ama10_alloc_f32(MDt);
+            float *dj_raw_all = ama10_alloc_f32(MDt);
+            for (size_t i = 0; i < MDt; ++i) {
+                dot_a += (double)dz_dec_cat[i] * (double)ij_proj_cat[i];
+                d_proj[i] = ij_sa * dz_dec_cat[i];
+            }
+            m->dalpha_jepa[0] += (float)((1.0 - (double)ij_sa * (double)ij_sa) * dot_a);
+            ama10_linear_backward(dj_n_all, m->dw_jepa_inj, NULL, d_proj, ij_n_cat, m->w_jepa_inj, M_total, D, D, 0, 0);
+            for (int bb = 0; bb < B; ++bb) {
+                int Mb = M_list[bb];
+                int moff = M_offsets[bb];
+                int jepa_pairs = (Mb > 1 && m->cfg.jepa_loss_weight > 0.0f) ? (Mb - 1) : 0;
+                if (jepa_pairs > 0) {
+                    float *jt_n = ama10_alloc_f32((size_t)jepa_pairs * (size_t)D);
+                    ama10_l2norm_forward(jt_n, NULL, ws->chunk_caches[bb].z_chunk + (size_t)D, jepa_pairs, D, 1e-6f);
+                    float jscale = -m->cfg.jepa_loss_weight / (float)jepa_pairs;
+                    float *dst_j = dj_n_all + (size_t)moff * D;
+                    for (size_t i = 0; i < (size_t)jepa_pairs * (size_t)D; ++i) dst_j[i] += jscale * jt_n[i];
+                    free(jt_n);
+                }
+            }
+            ama10_l2norm_backward(dj_raw_all, dj_n_all, ij_n_cat, ij_inv_cat, M_total, D);
+            ama10_linear_backward(dz_core_cat, m->dw_jepa, NULL, dj_raw_all, ws->z_core_cat, m->w_jepa, M_total, D, D, 0, 0);
+            free(d_proj); free(dj_n_all); free(dj_raw_all); free(dz_dec_cat);
         }
 
         /* 5C. Ragged-Batched RTX 4050 GPU Recurrent Concept Core Backward */
@@ -1875,6 +2100,7 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
     if (out_sum_M)   *out_sum_M   = M_total;
 
     free(T_list); free(T_offsets); free(M_list); free(M_offsets);
+    if (use_ijepa) { free(ij_raw_cat); free(ij_n_cat); free(ij_inv_cat); free(ij_proj_cat); free(z_dec_cat); }
     free(logits_m2); free(logits_m3); free(dlogits_m2); free(dlogits_m3);
     free(do_out_cat); free(dlogits_cat); free(dz_core_cat); free(dz_chunk_cat);
     return avg;
@@ -1994,46 +2220,53 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
         n++;
     }
 
-    /* 50%-Overlapping Boustrophedon (Snake) 2D Patch Synthesis with Smooth 2D Bilinear Blending
-       (stride = patch_side / 2 -> zero 4x4 grid boundary seams!) */
-    int stride = patch_side > 1 ? (patch_side / 2) : 1;
-    int img_w = (grid_w - 1) * stride + patch_side;
-    int img_h = (grid_h - 1) * stride + patch_side;
-    float *rgb_acc = ama10_alloc_f32((size_t)img_w * (size_t)img_h * 3);
-    float *w_acc   = ama10_alloc_f32((size_t)img_w * (size_t)img_h);
-    unsigned char *rgb = (unsigned char *)calloc((size_t)img_w * (size_t)img_h * 3, 1);
+    int img_w = 0, img_h = 0;
+    unsigned char *rgb = NULL;
+    if (Pv == 192 && grid_w == 16 && grid_h == 9) {
+        /* True Native 1080P (1920x1080) Continuous Lapped 2D-DCT Synthesis (zero mosaic seams!) */
+        img_w = 1920; img_h = 1080;
+        rgb = (unsigned char *)calloc((size_t)img_w * (size_t)img_h * 3, 1);
+        ama10_vision_decode_1080p(patches, rgb);
+    } else {
+        int stride = (patch_side == 8) ? 6 : (patch_side > 1 ? (patch_side / 2) : 1);
+        img_w = (grid_w - 1) * stride + patch_side;
+        img_h = (grid_h - 1) * stride + patch_side;
+        float *rgb_acc = ama10_alloc_f32((size_t)img_w * (size_t)img_h * 3);
+        float *w_acc   = ama10_alloc_f32((size_t)img_w * (size_t)img_h);
+        rgb = (unsigned char *)calloc((size_t)img_w * (size_t)img_h * 3, 1);
 
-    for (int gy = 0; gy < grid_h; ++gy) {
-        for (int gx = 0; gx < grid_w; ++gx) {
-            const float *patch = patches + (size_t)(gy * grid_w + gx) * Pv;
-            for (int py = 0; py < patch_side; ++py) {
-                float wy = 0.5f * (1.0f - cosf(6.283185307f * ((float)py + 0.5f) / (float)patch_side)) + 0.15f;
-                for (int px = 0; px < patch_side; ++px) {
-                    float wx = 0.5f * (1.0f - cosf(6.283185307f * ((float)px + 0.5f) / (float)patch_side)) + 0.15f;
-                    float w2d = wx * wy;
-                    int iy = gy * stride + py;
-                    int ix = gx * stride + px;
-                    size_t pidx = (size_t)iy * (size_t)img_w + (size_t)ix;
-                    w_acc[pidx] += w2d;
-                    for (int c = 0; c < 3; ++c) {
-                        float val = patch[(py * patch_side + px) * 3 + c];
-                        rgb_acc[pidx * 3 + c] += w2d * val;
+        for (int gy = 0; gy < grid_h; ++gy) {
+            for (int gx = 0; gx < grid_w; ++gx) {
+                const float *patch = patches + (size_t)(gy * grid_w + gx) * Pv;
+                for (int py = 0; py < patch_side; ++py) {
+                    float wy = 0.5f * (1.0f - cosf(6.283185307f * ((float)py + 0.5f) / (float)patch_side)) + 0.15f;
+                    for (int px = 0; px < patch_side; ++px) {
+                        float wx = 0.5f * (1.0f - cosf(6.283185307f * ((float)px + 0.5f) / (float)patch_side)) + 0.15f;
+                        float w2d = wx * wy;
+                        int iy = gy * stride + py;
+                        int ix = gx * stride + px;
+                        size_t pidx = (size_t)iy * (size_t)img_w + (size_t)ix;
+                        w_acc[pidx] += w2d;
+                        for (int c = 0; c < 3; ++c) {
+                            float val = patch[(py * patch_side + px) * 3 + c];
+                            rgb_acc[pidx * 3 + c] += w2d * val;
+                        }
                     }
                 }
             }
         }
-    }
-    for (int i = 0; i < img_w * img_h; ++i) {
-        float inv_w = w_acc[i] > 1e-6f ? (1.0f / w_acc[i]) : 1.0f;
-        for (int c = 0; c < 3; ++c) {
-            float v01 = 0.5f * (rgb_acc[i * 3 + c] * inv_w + 1.0f);
-            if (v01 < 0.0f) v01 = 0.0f;
-            if (v01 > 1.0f) v01 = 1.0f;
-            rgb[i * 3 + c] = (unsigned char)(v01 * 255.0f + 0.5f);
+        for (int i = 0; i < img_w * img_h; ++i) {
+            float inv_w = w_acc[i] > 1e-6f ? (1.0f / w_acc[i]) : 1.0f;
+            for (int c = 0; c < 3; ++c) {
+                float v01 = 0.5f * (rgb_acc[i * 3 + c] * inv_w + 1.0f);
+                if (v01 < 0.0f) v01 = 0.0f;
+                if (v01 > 1.0f) v01 = 1.0f;
+                rgb[i * 3 + c] = (unsigned char)(v01 * 255.0f + 0.5f);
+            }
         }
+        free(rgb_acc);
+        free(w_acc);
     }
-    free(rgb_acc);
-    free(w_acc);
 
     FILE *fp = fopen(ppm_path, "wb");
     int rc = -1;
@@ -2083,11 +2316,14 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
     int n = ama10_utf8_encode(prompt_utf8, toks, max_T - n_frames - 2, 1, 0);
     toks[n++] = AMA10_TOK_AUD_START;
 
-    int hop = Pa / 4; /* 75% overlapping Hann STFT/MDCT acoustic continuity */
+    int is_logmel = (Pa == 64) ? 1 : 0;
+    int hop = is_logmel ? 320 : (Pa / 4);
     if (hop < 1) hop = 1;
-    int total_samples = Pa + (n_frames - 1) * hop;
-    float *wave_acc = ama10_alloc_f32((size_t)total_samples);
-    float *win_acc  = ama10_alloc_f32((size_t)total_samples);
+    int sr_eff = is_logmel ? 16000 : sample_rate;
+    int total_samples = is_logmel ? (512 + (n_frames - 1) * hop) : (Pa + (n_frames - 1) * hop);
+    float *wave_acc  = ama10_alloc_f32((size_t)total_samples);
+    float *win_acc   = ama10_alloc_f32((size_t)total_samples);
+    float *mel_seq   = is_logmel ? ama10_alloc_f32((size_t)n_frames * (size_t)Pa) : NULL;
     int16_t *pcm = (int16_t *)calloc((size_t)total_samples, sizeof(int16_t));
     float *frame = ama10_alloc_f32((size_t)Pa);
     float *prev_spec  = ama10_alloc_f32((size_t)Pa);
@@ -2122,20 +2358,31 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
         memcpy(aud + (size_t)n * Pa, frame, (size_t)Pa * sizeof(float));
         n++;
 
-        /* Smooth 75% overlap-add with raised-cosine Hann window (click-free speech synthesis) */
-        int base = f * hop;
-        for (int s = 0; s < Pa && (base + s) < total_samples; ++s) {
-            float w = 0.5f * (1.0f - cosf(6.283185307f * (float)(s + 0.5f) / (float)Pa));
-            wave_acc[base + s] += frame[s] * w;
-            win_acc[base + s]  += w;
+        if (is_logmel) {
+            memcpy(mel_seq + (size_t)f * (size_t)Pa, frame, (size_t)Pa * sizeof(float));
+        } else {
+            /* Smooth 75% overlap-add with raised-cosine Hann window */
+            int base = f * hop;
+            for (int s = 0; s < Pa && (base + s) < total_samples; ++s) {
+                float w = 0.5f * (1.0f - cosf(6.283185307f * (float)(s + 0.5f) / (float)Pa));
+                wave_acc[base + s] += frame[s] * w;
+                win_acc[base + s]  += w;
+            }
         }
     }
-    for (int i = 0; i < total_samples; ++i) {
-        float v = win_acc[i] > 1e-6f ? (wave_acc[i] / win_acc[i]) : wave_acc[i];
-        if (v < -1.0f) v = -1.0f;
-        if (v >  1.0f) v =  1.0f;
-        pcm[i] = (int16_t)(v * 32767.0f);
+    if (is_logmel) {
+        total_samples = ama10_logmel_to_wav_griffin_lim(mel_seq, n_frames, Pa, sr_eff, 512, hop, 24,
+                                                        wave_acc, total_samples);
+        for (int i = 0; i < total_samples; ++i) pcm[i] = (int16_t)(wave_acc[i] * 32767.0f);
+    } else {
+        for (int i = 0; i < total_samples; ++i) {
+            float v = win_acc[i] > 1e-6f ? (wave_acc[i] / win_acc[i]) : wave_acc[i];
+            if (v < -1.0f) v = -1.0f;
+            if (v >  1.0f) v =  1.0f;
+            pcm[i] = (int16_t)(v * 32767.0f);
+        }
     }
+    free(mel_seq);
     free(wave_acc);
     free(win_acc);
     free(prev_spec);
@@ -2152,8 +2399,8 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
         write_u32_le(fp, 16U);
         write_u16_le(fp, 1U);                 /* PCM */
         write_u16_le(fp, 1U);                 /* Mono */
-        write_u32_le(fp, (uint32_t)sample_rate);
-        write_u32_le(fp, (uint32_t)(sample_rate * 2));
+        write_u32_le(fp, (uint32_t)sr_eff);
+        write_u32_le(fp, (uint32_t)(sr_eff * 2));
         write_u16_le(fp, 2U);                 /* Block align */
         write_u16_le(fp, 16U);                /* Bits per sample */
         fwrite("data", 1, 4, fp);
@@ -2278,6 +2525,8 @@ int ama10_generate_3d_ply(AMA10Model *m, const char *prompt_utf8,
 static const char AMA10_MAGIC_V1[8] = { 'A','M','A','1','0','F','P','1' };
 static const char AMA10_MAGIC_V2[8] = { 'A','M','A','1','0','F','P','2' };
 static const char AMA10_MAGIC_V3[8] = { 'A','M','A','1','0','F','P','3' };
+static const char AMA10_MAGIC_V4[8] = { 'A','M','A','1','0','F','P','4' };
+static const char AMA10_MAGIC_V5[8] = { 'A','M','A','1','0','F','P','5' };
 static const char AMA10Q_MAGIC[8]   = { 'A','M','A','1','0','Q','2','B' };
 
 typedef struct {
@@ -2303,10 +2552,37 @@ typedef struct {
     int n_byte_dec_layers;
 } AMA10ConfigV2;
 
+typedef struct {
+    int d_model, n_heads, n_kv_heads, head_dim, d_ff;
+    int n_core_layers, recurrent_steps, vocab_size;
+    int vision_patch_dim, audio_frame_dim, geo3d_patch_dim;
+    int flow_hidden_dim, flow_steps, max_seq_len;
+    float target_chunk_ratio, ratio_loss_weight, jepa_loss_weight, mtp_loss_weight;
+    int use_qat_ternary, use_hadamard_quest, use_psdc;
+    int ngram2_buckets, ngram3_buckets;
+    uint64_t seed;
+    int n_byte_dec_layers;
+    int n_byte_enc_layers;
+} AMA10ConfigV3;
+
+typedef struct {
+    int d_model, n_heads, n_kv_heads, head_dim, d_ff;
+    int n_core_layers, recurrent_steps, vocab_size;
+    int vision_patch_dim, audio_frame_dim, geo3d_patch_dim;
+    int flow_hidden_dim, flow_steps, max_seq_len;
+    float target_chunk_ratio, ratio_loss_weight, jepa_loss_weight, mtp_loss_weight;
+    int use_qat_ternary, use_hadamard_quest, use_psdc;
+    int ngram2_buckets, ngram3_buckets;
+    uint64_t seed;
+    int n_byte_dec_layers;
+    int n_byte_enc_layers;
+    int n_experts, moe_top_k, moe_d_ff;
+} AMA10ConfigV4;
+
 int ama10_save_checkpoint(const AMA10Model *m, const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
-    fwrite(AMA10_MAGIC_V3, 1, 8, fp);
+    fwrite(AMA10_MAGIC_V5, 1, 8, fp);
     fwrite(&m->cfg, sizeof(AMA10Config), 1, fp);
     uint64_t total = (uint64_t)m->params.total_numel;
     fwrite(&total, sizeof(uint64_t), 1, fp);
@@ -2327,8 +2603,16 @@ int ama10_load_checkpoint(AMA10Model *m, const char *path) {
     }
     AMA10Config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    if (memcmp(magic, AMA10_MAGIC_V3, 8) == 0) {
+    if (memcmp(magic, AMA10_MAGIC_V5, 8) == 0) {
         if (fread(&cfg, sizeof(AMA10Config), 1, fp) != 1) { fclose(fp); return -3; }
+    } else if (memcmp(magic, AMA10_MAGIC_V4, 8) == 0) {
+        AMA10ConfigV4 v4;
+        if (fread(&v4, sizeof(AMA10ConfigV4), 1, fp) != 1) { fclose(fp); return -3; }
+        memcpy(&cfg, &v4, sizeof(AMA10ConfigV4));
+    } else if (memcmp(magic, AMA10_MAGIC_V3, 8) == 0) {
+        AMA10ConfigV3 v3;
+        if (fread(&v3, sizeof(AMA10ConfigV3), 1, fp) != 1) { fclose(fp); return -3; }
+        memcpy(&cfg, &v3, sizeof(AMA10ConfigV3));
     } else if (memcmp(magic, AMA10_MAGIC_V2, 8) == 0) {
         AMA10ConfigV2 v2;
         if (fread(&v2, sizeof(AMA10ConfigV2), 1, fp) != 1) { fclose(fp); return -3; }

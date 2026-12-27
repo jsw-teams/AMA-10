@@ -11,6 +11,7 @@ option(AMA10_NATIVE_ARCH "Enable -march=native (AVX2/FMA/NEON) optimizations" ON
 add_library(ama10_core STATIC
     src/tensor.c
     src/spectral.c
+    src/hkv.c
     src/opencl_backend.c
     src/opencl_core.c
     src/chunking.c

@@ -7,6 +7,8 @@
 #include "ama10_data.h"
 #include "ama10_align.h"
 #include "ama10_eval.h"
+#include "ama10_hkv.h"
+#include "ama10_spectral.h"
 #include "ama10_opencl.h"
 #include "ama10_runtime.h"
 #include "ama10_spectral.h"
@@ -469,7 +471,7 @@ static void test_distill_grpo_and_data(void) {
                 fabsf(ds2.records[0].vis_patches[5] - 0.42f) < 1e-6f &&
                 fabsf(ds2.records[0].aud_frames[7] + 0.33f) < 1e-6f &&
                 fabsf(ds2.records[0].geo3d_patches[11] - 0.77f) < 1e-6f;
-    CHECK(ok_eq, ".ama10d omni-dataset binary shard roundtrip exact");
+    CHECK(ok_eq, "%s", ".ama10d omni-dataset binary shard roundtrip exact");
     remove(dspath);
     ama10_dataset_free(&ds);
     ama10_dataset_free(&ds2);
@@ -862,6 +864,256 @@ static void test_t2b_kd_gradcheck(void) {
     ama10_model_free(&m);
 }
 
+/* 12. Shared + Top-K Concept-MoE Analytical Gradcheck, Sparse Upcycling & RTX 4050 GPU Parity */
+static void test_concept_moe_gradcheck_and_gpu_parity(void) {
+    printf("\n[Test 12] Shared+Top-2 Concept-MoE Analytical Gradcheck, Sparse Upcycling & GPU Parity\n");
+    AMA10Config cfg = ama10_config_preset(AMA10_PRESET_MICRO);
+    cfg.recurrent_steps = 2;
+    cfg.mtp_loss_weight = 0.0f;
+    cfg.jepa_loss_weight = 0.0f;
+    cfg.ratio_loss_weight = 0.0f;
+    cfg.n_experts = 4;
+    cfg.moe_top_k = 2;
+    cfg.moe_d_ff  = 32;
+    cfg.seed = 20261228ULL;
+
+    AMA10Model m;
+    ama10_model_init(&m, &cfg);
+
+    int T = 10;
+    int mod[10] = {0};
+    int toks[10] = { AMA10_TOK_BOS, 'A','M','A','-','1','0','M','o','E' };
+    int tgts[10] = { 'A','M','A','-','1','0','M','o','E', AMA10_TOK_EOS };
+    AMA10BatchItem item;
+    memset(&item, 0, sizeof(item));
+    item.T = T; item.mod = mod; item.tokens = toks; item.target_tokens = tgts;
+
+    ama10_param_zero_grad(&m.params);
+    AMA10LossReport base = ama10_model_forward_backward(&m, &item, 2, 1, 0);
+
+    /* Finite-diff gradcheck across router + routed expert weights (w_router, w_egate, w_eup, w_edown) */
+    const float eps = 1e-3f;
+    float max_err = 0.0f;
+    const char *worst = "none";
+    for (size_t pi = 0; pi < m.params.count; ++pi) {
+        AMA10Param *p = &m.params.items[pi];
+        if (!p->name || strstr(p->name, "moe_") == NULL) continue;
+        for (int k = 0; k < 2 && (size_t)k < p->numel; ++k) {
+            size_t idx = (size_t)((k * 17 + 3) % (int)p->numel);
+            float ana = p->grad[idx];
+            float orig = p->data[idx];
+            p->data[idx] = orig + eps;
+            float lp = ama10_model_forward_backward(&m, &item, 2, 0, 0).total_loss;
+            p->data[idx] = orig - eps;
+            float lm = ama10_model_forward_backward(&m, &item, 2, 0, 0).total_loss;
+            p->data[idx] = orig;
+            float num = (lp - lm) / (2.0f * eps);
+            float err = fabsf(num - ana);
+            if (err > max_err) { max_err = err; worst = p->name; }
+        }
+    }
+    CHECK(max_err < 1e-3f && base.text_ce_loss > 0.0f,
+          "Concept-MoE analytical gradcheck exact across router+experts (max_err=%.2e at %s)", max_err, worst);
+
+    /* Function-Preserving Sparse Upcycling (Dense -> Shared+Top-2 of 4 MoE) + AMA10FP4 roundtrip */
+    AMA10Config dcfg = ama10_config_preset(AMA10_PRESET_MICRO);
+    dcfg.recurrent_steps = 2;
+    dcfg.seed = 20261228ULL;
+    AMA10Model dense, moe_up, moe_rel;
+    ama10_model_init(&dense, &dcfg);
+    int urc = ama10_model_upcycle_moe(&moe_up, &dense, dcfg.n_core_layers, 1, 1, dcfg.d_ff, 4, 2, 32);
+    AMA10LossReport rd = ama10_model_forward_backward(&dense, &item, 2, 0, 77ULL);
+    ama10_param_zero_grad(&moe_up.params);
+    AMA10LossReport ru = ama10_model_forward_backward(&moe_up, &item, 2, 1, 77ULL);
+    float ldiff = fabsf(rd.total_loss - ru.total_loss);
+    float exp_g = 0.0f;
+    for (int e = 0; e < 4; ++e) {
+        for (size_t i = 0; i < (size_t)dcfg.d_model * 32; ++i) exp_g += fabsf(moe_up.core.layers[0].dw_edown[e][i]);
+    }
+    int sr = ama10_save_checkpoint(&moe_up, "test_moe_tmp.ama10");
+    int lr = ama10_load_checkpoint(&moe_rel, "test_moe_tmp.ama10");
+    remove("test_moe_tmp.ama10");
+    AMA10LossReport rr = ama10_model_forward_backward(&moe_rel, &item, 2, 0, 77ULL);
+    CHECK(urc == 0 && ldiff < 1e-5f && exp_g > 1e-4f && sr == 0 && lr == 0 && fabsf(ru.total_loss - rr.total_loss) < 1e-6f,
+          "Bit-exact Sparse Upcycling (loss_diff=%.2e, step1_edown_grad=%.3f) + AMA10FP4 reload exact", ldiff, exp_g);
+
+    /* RTX 4050 OpenCL GPU Parity on active non-zero Concept-MoE (all router & expert tensors!) */
+    AMA10Model mgpu;
+    ama10_model_init(&mgpu, &cfg);
+    int ocl_on = (ama10_ocl_init(-1, -1) == 0);
+    AMA10BatchWorkspace ws;
+    ama10_batch_workspace_init(&ws, &mgpu, 2);
+    AMA10Model workers[2];
+    ama10_worker_init(&workers[0], &mgpu);
+    ama10_worker_init(&workers[1], &mgpu);
+    if (ocl_on) {
+        ama10_worker_trim_batched_gpu(&workers[0]);
+        ama10_worker_trim_batched_gpu(&workers[1]);
+    }
+    AMA10BatchItem pair[2] = { item, item };
+    uint64_t fseeds[2] = { 11ULL, 11ULL };
+    AMA10LossReport br = ama10_model_batch_forward_backward(&mgpu, &ws, workers, 2, pair, 2, 2, 1, fseeds, NULL, NULL, NULL, NULL);
+    if (ocl_on) ama10_ocl_shutdown();
+
+    float max_g_err = 0.0f;
+    const char *worst_g = "none";
+    for (size_t i = 0; i < m.params.count; ++i) {
+        for (size_t j = 0; j < m.params.items[i].numel; ++j) {
+            float e = fabsf(m.params.items[i].grad[j] - mgpu.params.items[i].grad[j]);
+            if (e > max_g_err) { max_g_err = e; worst_g = m.params.items[i].name; }
+        }
+    }
+    CHECK(fabsf(br.total_loss - base.total_loss) < 1e-5f && max_g_err < 1e-4f,
+          "Concept-MoE RTX 4050 GPU parity across all %zu tensors (max_grad_err=%.2e at %s)",
+          m.params.count, max_g_err, worst_g);
+
+    ama10_worker_free(&workers[0]);
+    ama10_worker_free(&workers[1]);
+    ama10_batch_workspace_free(&ws);
+    ama10_model_free(&mgpu);
+    ama10_model_free(&moe_rel);
+    ama10_model_free(&moe_up);
+    ama10_model_free(&dense);
+    ama10_model_free(&m);
+}
+
+/* ---------------- Test 13: Inject-JEPA Gradcheck, PS-HKV, BDH-CLEF & 16kHz Log-Mel Vocoder ---------------- */
+
+static void test_inject_jepa_hkv_and_logmel(void) {
+    printf("\n[Test 13] Closed-Loop Inject-JEPA Gradcheck + PS-HKV + BDH-CLEF + 16kHz Log-Mel Vocoder\n");
+
+    /* 13A. Closed-Loop Inject-JEPA analytical finite-diff gradcheck + 0.00 step-0 preservation + AMA10FP5 */
+    AMA10Config cfg = ama10_config_preset(AMA10_PRESET_MICRO);
+    cfg.d_model = 32; cfg.n_heads = 4; cfg.n_kv_heads = 2; cfg.head_dim = 8; cfg.d_ff = 64;
+    cfg.n_core_layers = 2; cfg.max_seq_len = 64; cfg.use_inject_jepa = 0;
+
+    int toks[24], tgts[24], mod[24];
+    const char *s = "Causal world model test.";
+    int T = ama10_utf8_encode(s, toks, 24, 1, 0);
+    for (int t = 0; t < T; ++t) { mod[t] = AMA10_MOD_TEXT; tgts[t] = (t + 1 < T) ? toks[t + 1] : AMA10_TOK_EOS; }
+    AMA10BatchItem item;
+    memset(&item, 0, sizeof(item));
+    item.T = T; item.mod = mod; item.tokens = toks; item.target_tokens = tgts;
+
+    AMA10Model base_m, up_m, rel_m;
+    ama10_model_init(&base_m, &cfg);
+    ama10_model_upcycle_hq(&up_m, &base_m, cfg.vision_patch_dim, cfg.audio_frame_dim, 1);
+    AMA10LossReport r_base = ama10_model_forward_backward(&base_m, &item, 2, 0, 19ULL);
+    AMA10LossReport r_up0  = ama10_model_forward_backward(&up_m,   &item, 2, 0, 19ULL);
+    float diff0 = fabsf(r_base.total_loss - r_up0.total_loss);
+
+    /* Activate non-zero alpha_jepa = 0.5 and finite-diff check alpha_jepa, w_jepa_inj, w_jepa */
+    up_m.alpha_jepa[0] = 0.50f;
+    for (int i = 0; i < cfg.d_model * cfg.d_model; ++i) up_m.w_jepa_inj[i] *= 8.0f;
+    ama10_param_zero_grad(&up_m.params);
+    ama10_model_forward_backward(&up_m, &item, 2, 1, 19ULL);
+    const float eps = 5e-3f;
+    float max_abs = 0.0f;
+    float *ptrs[3] = { up_m.alpha_jepa, up_m.w_jepa_inj + 7, up_m.w_jepa + 13 };
+    float *gpts[3] = { up_m.dalpha_jepa, up_m.dw_jepa_inj + 7, up_m.dw_jepa + 13 };
+    for (int k = 0; k < 3; ++k) {
+        float orig = *ptrs[k];
+        *ptrs[k] = orig + eps;
+        float lp = ama10_model_forward_backward(&up_m, &item, 2, 0, 19ULL).total_loss;
+        *ptrs[k] = orig - eps;
+        float lm = ama10_model_forward_backward(&up_m, &item, 2, 0, 19ULL).total_loss;
+        *ptrs[k] = orig;
+        float num = (lp - lm) / (2.0f * eps);
+        float ana = *gpts[k];
+        float ae  = fabsf(num - ana);
+        if (ae > max_abs) max_abs = ae;
+    }
+
+    int sr = ama10_save_checkpoint(&up_m, "test_fp5_tmp.ama10");
+    int lr = ama10_load_checkpoint(&rel_m, "test_fp5_tmp.ama10");
+    remove("test_fp5_tmp.ama10");
+    AMA10LossReport r_rel = ama10_model_forward_backward(&rel_m, &item, 2, 0, 19ULL);
+    AMA10LossReport r_cur = ama10_model_forward_backward(&up_m,  &item, 2, 0, 19ULL);
+    CHECK(diff0 < 1e-6f && max_abs < 5e-4f && sr == 0 && lr == 0 && fabsf(r_rel.total_loss - r_cur.total_loss) < 1e-6f,
+          "Inject-JEPA step-0 exact (%.2e) + finite-diff gradcheck (max_abs=%.2e) + AMA10FP5 reload",
+          diff0, max_abs);
+    ama10_model_free(&base_m); ama10_model_free(&up_m); ama10_model_free(&rel_m);
+
+    /* 13B. PS-HKV Hierarchical Importance-Aware KV Cache + BDH-CLEF Active-Inference Controller */
+    AMA10PSHKVCache hkv;
+    ama10_pshkv_init(&hkv, 2, 16, 32, 4, 8);
+    AMA10Rng rng;
+    ama10_rng_seed(&rng, 20261229ULL);
+    float kv_k[32], kv_v[32], qv[64], outv[64];
+    for (int t = 0; t < 128; ++t) {
+        for (int i = 0; i < 32; ++i) {
+            kv_k[i] = ama10_rng_normal(&rng) * 0.5f;
+            kv_v[i] = ama10_rng_normal(&rng) * 0.5f;
+        }
+        float p_bd = (t == 20 || t == 40) ? 1.0f : 0.05f;
+        ama10_pshkv_append(&hkv, kv_k, kv_v, t, p_bd);
+        for (int i = 0; i < 64; ++i) qv[i] = ama10_rng_normal(&rng) * 0.5f;
+        ama10_pshkv_attend(&hkv, qv, 4, 0.25f, outv);
+    }
+    int kept_sink = (hkv.orig_pos[0] == 0 && hkv.orig_pos[3] == 3);
+    int finite_o = 1;
+    for (int i = 0; i < 64; ++i) if (!isfinite(outv[i])) finite_o = 0;
+    size_t hkv_mem = ama10_pshkv_memory_bytes(&hkv);
+    float h0[8] = { 1,0,0,0, 1,0,0,0 }, h1[8] = { 1.01f,0,0,0, 1,0,0,0 }, h2[8] = { -1,1,0,0, 0,1,0,0 };
+    float fe_low  = ama10_active_inference_free_energy(h1, h0, 8);
+    float fe_high = ama10_active_inference_free_energy(h2, h0, 8);
+    int exit_low  = !ama10_bdh_clef_should_continue(fe_low,  1, 1, 4, 0.15f);
+    int deep_high =  ama10_bdh_clef_should_continue(fe_high, 1, 1, 4, 0.15f);
+    CHECK(hkv.count == 32 && kept_sink && finite_o && hkv_mem < 8192 && exit_low && deep_high,
+          "PS-HKV bounded cache (128->%d slots, %zu B, sinks OK) + BDH-CLEF FE (low=%.3f exit, high=%.3f deepen)",
+          hkv.count, hkv_mem, fe_low, fe_high);
+    ama10_pshkv_free(&hkv);
+
+    /* 13C. Pure-C11 Radix-2 FFT 16 kHz Log-Mel -> Fast Griffin-Lim Multi-Second Audio Roundtrip */
+    int sr_hz = 16000, n_fft = 512, hop = 320, n_mels = 64, n_s = 20800; /* 1.30 s @ 16kHz */
+    float *pcm_in  = ama10_alloc_f32((size_t)n_s);
+    float *mel_buf = ama10_alloc_f32(80 * (size_t)n_mels);
+    float *pcm_out = ama10_alloc_f32((size_t)n_s);
+    for (int n = 0; n < n_s; ++n) {
+        float t = (float)n / (float)sr_hz;
+        float env = 0.5f * (1.0f - cosf(2.0f * 3.14159265f * t / 1.3f));
+        float v = 0.0f;
+        /* Realistic harmonic vocal formant series (F0=150Hz + 12 harmonics up to 3.6kHz) */
+        for (int h = 1; h <= 12; ++h) v += (0.25f / (float)h) * sinf(2.0f * 3.14159265f * (150.0f * (float)h) * t);
+        pcm_in[n] = env * v;
+    }
+    int nf = ama10_wav_to_logmel(pcm_in, n_s, sr_hz, n_fft, hop, n_mels, mel_buf, 80);
+    int ns_rec = ama10_logmel_to_wav_griffin_lim(mel_buf, nf, n_mels, sr_hz, n_fft, hop, 20, pcm_out, n_s);
+    float *mel_rec = ama10_alloc_f32((size_t)nf * (size_t)n_mels);
+    int nf2 = ama10_wav_to_logmel(pcm_out, ns_rec, sr_hz, n_fft, hop, n_mels, mel_rec, nf);
+    double mel_mae = 0.0;
+    for (int i = 0; i < nf2 * n_mels; ++i) mel_mae += fabs((double)mel_buf[i] - (double)mel_rec[i]);
+    mel_mae /= (double)(nf2 * n_mels + 1);
+    CHECK(nf >= 60 && ns_rec >= 16000 && mel_mae < 0.08,
+          "16kHz 64-Mel Fast Griffin-Lim roundtrip (frames=%d, %.2fs, mel_MAE=%.4f)",
+          nf, (double)ns_rec / (double)sr_hz, mel_mae);
+    free(pcm_in); free(mel_buf); free(pcm_out); free(mel_rec);
+
+    /* 13D. Native 1080P (1920x1080) 16x9 Lapped 2D-DCT Encode -> Decode Roundtrip */
+    size_t hd_bytes = (size_t)1920 * 1080 * 3;
+    unsigned char *hd_in  = (unsigned char *)malloc(hd_bytes);
+    unsigned char *hd_out = (unsigned char *)malloc(hd_bytes);
+    float *hd_tiles = ama10_alloc_f32(144 * 192);
+    for (int y = 0; y < 1080; ++y) {
+        for (int x = 0; x < 1920; ++x) {
+            float fx = (float)x / 1920.0f, fy = (float)y / 1080.0f;
+            hd_in[((size_t)y * 1920 + x) * 3 + 0] = (unsigned char)(127.0f + 100.0f * sinf(6.283185f * fx * 2.0f));
+            hd_in[((size_t)y * 1920 + x) * 3 + 1] = (unsigned char)(127.0f + 100.0f * cosf(6.283185f * fy * 2.0f));
+            hd_in[((size_t)y * 1920 + x) * 3 + 2] = (unsigned char)(255.0f * 0.5f * (fx + fy));
+        }
+    }
+    ama10_vision_encode_1080p(hd_in, hd_tiles);
+    ama10_vision_decode_1080p(hd_tiles, hd_out);
+    double hd_mse = 0.0;
+    for (size_t i = 0; i < hd_bytes; ++i) {
+        double d = ((double)hd_in[i] - (double)hd_out[i]) / 255.0;
+        hd_mse += d * d;
+    }
+    double hd_psnr = 10.0 * log10(1.0 / (hd_mse / (double)hd_bytes + 1e-10));
+    CHECK(hd_psnr > 28.0, "Native 1080P (1920x1080) 16x9 Lapped 2D-DCT roundtrip PSNR=%.2f dB (> 28 dB)", hd_psnr);
+    free(hd_in); free(hd_out); free(hd_tiles);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  AMA-10 (%s) Pure-C11 Verification & Gradient-Check Suite\n", AMA10_VERSION_STR);
@@ -879,6 +1131,8 @@ int main(void) {
     test_batched_gpu_parity();
     test_function_preserving_upcycle();
     test_t2b_kd_gradcheck();
+    test_concept_moe_gradcheck_and_gpu_parity();
+    test_inject_jepa_hkv_and_logmel();
 
     printf("\n============================================================\n");
     if (g_failures == 0) {

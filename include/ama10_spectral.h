@@ -31,6 +31,23 @@ void ama10_geo3d_dct_to_patch(const float *dct_in, float *pts_xyzrgb, int n_pts)
 void ama10_spectral_compress(const float *dct_in, float *bounded_out, int dim, float gain);
 void ama10_spectral_expand(const float *bounded_in, float *dct_out, int dim, float gain);
 
+/* Pure-C11 Native 1080P (1920x1080, 16:9) Lapped 2D-DCT Spectral Codec:
+   16x9 = 144 macro-tiles (120x120 stride, 160x160 lapped Hann support) x (8x8x3 = 192 coeffs).
+   Zero mosaic blocks, exact 16:9 Full-HD input recognition & 1920x1080 continuous synthesis! */
+void ama10_vision_encode_1080p(const unsigned char *rgb_1920x1080, float *out_tiles_144x192);
+void ama10_vision_decode_1080p(const float *tiles_144x192, unsigned char *out_rgb_1920x1080);
+void ama10_vision_decode_1080p_f32(const float *tiles_144x192, float *out_rgb_f32, int out_w, int out_h);
+
+/* Pure-C11 Radix-2 Cooley-Tukey FFT & 16 kHz Log-Mel Acoustic Vocoder (Zero external libs!)
+   Enables multi-second (1.28s-2.0s @ 16kHz, 50 Hz frame rate) natural speech & audio synthesis. */
+void ama10_fft_radix2(float *re, float *im, int N, int inverse);
+int  ama10_wav_to_logmel(const float *pcm, int n_samples, int sample_rate,
+                         int n_fft, int hop, int n_mels,
+                         float *out_mel, int max_frames);
+int  ama10_logmel_to_wav_griffin_lim(const float *mel_frames, int n_frames, int n_mels,
+                                     int sample_rate, int n_fft, int hop, int gl_iters,
+                                     float *out_pcm, int max_samples);
+
 #ifdef __cplusplus
 }
 #endif
