@@ -391,8 +391,9 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 else v_p++;
                 if (++seen >= 2) {
                     const float *pvs = NULL, *p2vs = NULL;
-                    int p1 = (v_p % 4) > 0 ? (v_p - 1) : -1;
-                    int p2 = (v_p >= 4) ? (v_p - 4) : -1;
+                    int vgw = (Pv >= 192) ? 16 : 4;
+                    int p1 = (v_p % vgw) > 0 ? (v_p - 1) : -1;
+                    int p2 = (v_p >= vgw) ? (v_p - vgw) : -1;
                     int t1 = v_start + p1 + 1;
                     int t2 = v_start + p2 + 1;
                     if (p1 >= 0 && t1 >= 0 && t1 < item.T && mod[t1] == AMA10_MOD_VISION) {
@@ -479,8 +480,9 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 else v_p++;
                 if (++seen >= 2) {
                     const float *pvs = NULL, *p2vs = NULL;
-                    int p1 = (v_p % 4) > 0 ? (v_p - 1) : -1;
-                    int p2 = (v_p >= 4) ? (v_p - 4) : -1;
+                    int vgw = (Pv >= 192) ? 16 : 4;
+                    int p1 = (v_p % vgw) > 0 ? (v_p - 1) : -1;
+                    int p2 = (v_p >= vgw) ? (v_p - vgw) : -1;
                     int t1 = v_start + p1 + 1;
                     int t2 = v_start + p2 + 1;
                     if (p1 >= 0 && t1 >= 0 && t1 < item.T && mod[t1] == AMA10_MOD_VISION) {
@@ -573,13 +575,13 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 }
             }
         }
-        /* TRUE FREE-RUNNING AUTOREGRESSIVE ROLLOUTS (ZERO Teacher-Forced Overlap Copy!) */
+        /* TRUE FREE-RUNNING AUTOREGRESSIVE ROLLOUTS (ZERO Teacher-Forced Overlap Copy! Always Text->Media conditioned) */
         for (int k = 0; k < 4 && nv_ids > 0; ++k) {
             uint32_t rid = v_ids[ama10_rng_u64(&live_rng) % nv_ids];
             AMA10BatchItem item;
-            ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
-                                          mod, toks, tgts, vis_in, vis_tgt, vis_has,
-                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
+            ama10_dataset_make_batch_item_ex(val_ds, rid, &m->cfg, 0,
+                                             mod, toks, tgts, vis_in, vis_tgt, vis_has,
+                                             aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
             int v_start = -1, n_vp = 0;
             for (int t = 0; t < item.T; ++t) {
                 if (vis_has[t]) { if (v_start < 0) v_start = t; n_vp++; }
@@ -657,9 +659,9 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         for (int k = 0; k < 4 && na_ids > 0; ++k) {
             uint32_t rid = a_ids[ama10_rng_u64(&live_rng) % na_ids];
             AMA10BatchItem item;
-            ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
-                                          mod, toks, tgts, vis_in, vis_tgt, vis_has,
-                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
+            ama10_dataset_make_batch_item_ex(val_ds, rid, &m->cfg, 0,
+                                             mod, toks, tgts, vis_in, vis_tgt, vis_has,
+                                             aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
             int a_start = -1, n_af = 0;
             for (int t = 0; t < item.T; ++t) {
                 if (aud_has[t]) { if (a_start < 0) a_start = t; n_af++; }
@@ -702,9 +704,10 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                         ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
                                           p1_sp, f > 1 ? p2_sp : NULL, sample_a, m->cfg.flow_steps, &live_rng);
                         ama10_idct1d_ortho(sample_a, cur_f, Pa);
+                        float a_lim = is_lm ? 1.0f : 0.98f;
                         for (int j = 0; j < Pa; ++j) {
-                            if (cur_f[j] < -0.98f) cur_f[j] = -0.98f;
-                            if (cur_f[j] >  0.98f) cur_f[j] =  0.98f;
+                            if (cur_f[j] < -a_lim) cur_f[j] = -a_lim;
+                            if (cur_f[j] >  a_lim) cur_f[j] =  a_lim;
                         }
                         memcpy(p2_sp, p1_sp, (size_t)Pa * sizeof(float));
                         ama10_dct1d_ortho(cur_f, p1_sp, Pa);
@@ -745,9 +748,9 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         for (int k = 0; k < 4 && n3_ids > 0; ++k) {
             uint32_t rid = g3_ids[ama10_rng_u64(&live_rng) % n3_ids];
             AMA10BatchItem item;
-            ama10_dataset_make_batch_item(val_ds, rid, &m->cfg,
-                                          mod, toks, tgts, vis_in, vis_tgt, vis_has,
-                                          aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
+            ama10_dataset_make_batch_item_ex(val_ds, rid, &m->cfg, 0,
+                                             mod, toks, tgts, vis_in, vis_tgt, vis_has,
+                                             aud_in, aud_tgt, aud_has, geo3d_in, geo3d_tgt, geo3d_has, &item);
             int g_start = -1, n_gp = 0;
             for (int t = 0; t < item.T; ++t) {
                 if (geo3d_has[t]) { if (g_start < 0) g_start = t; n_gp++; }
@@ -1033,7 +1036,7 @@ void ama10_print_audit_report(const AMA10AuditReport *rep) {
                     rep->live_3d_prompt_delta >= 0.05f);
     printf("    Vision Free-Run Gate       : PSNR=%.2f dB | SSIM=%.3f | %dx%d | seam=%.2f | pDelta=%.3f [%s]\n",
            rep->val_vision_freerun_psnr_db, rep->val_vision_ssim,
-           rep->live_vision_img_w, rep->live_vision_img_w,
+           rep->live_vision_img_w, (rep->live_vision_img_w == 1920 ? 1080 : rep->live_vision_img_w),
            rep->live_vision_seam_ratio, rep->live_vision_prompt_delta,
            vis_ok ? "PASS" : "FAIL");
     printf("      (diag TF-1step PSNR=%.2f dB, live std=%.2f — NOT gated)\n",

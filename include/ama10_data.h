@@ -60,7 +60,16 @@ void ama10_dataset_free(AMA10Dataset *ds);
 /* Write a dataset to .ama10d binary shard */
 int  ama10_dataset_save(const AMA10Dataset *ds, const char *path);
 
-/* Materialize record `rec_idx` into an interleaved AMA10BatchItem (text + vision + audio + 3D) */
+/* Materialize record `rec_idx` into an interleaved AMA10BatchItem (text + vision + audio + 3D).
+   force_order: <0 = 50/50 bidirectional alternation, 0 = Text->Media (gen), 1 = Media->Text (recog/ASR). */
+void ama10_dataset_make_batch_item_ex(const AMA10Dataset *ds, uint32_t rec_idx,
+                                      const AMA10Config *cfg, int force_order,
+                                      int *mod, int *toks, int *tgts,
+                                      float *vis_in, float *vis_tgt, int *vis_has,
+                                      float *aud_in, float *aud_tgt, int *aud_has,
+                                      float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
+                                      AMA10BatchItem *out_item);
+
 void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
                                    const AMA10Config *cfg,
                                    int *mod, int *toks, int *tgts,

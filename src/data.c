@@ -167,13 +167,13 @@ void ama10_dataset_free(AMA10Dataset *ds) {
     memset(ds, 0, sizeof(*ds));
 }
 
-void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
-                                   const AMA10Config *cfg,
-                                   int *mod, int *toks, int *tgts,
-                                   float *vis_in, float *vis_tgt, int *vis_has,
-                                   float *aud_in, float *aud_tgt, int *aud_has,
-                                   float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
-                                   AMA10BatchItem *out_item) {
+void ama10_dataset_make_batch_item_ex(const AMA10Dataset *ds, uint32_t rec_idx,
+                                      const AMA10Config *cfg, int force_order,
+                                      int *mod, int *toks, int *tgts,
+                                      float *vis_in, float *vis_tgt, int *vis_has,
+                                      float *aud_in, float *aud_tgt, int *aud_has,
+                                      float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
+                                      AMA10BatchItem *out_item) {
     int max_T = cfg->max_seq_len;
     int Pv  = cfg->vision_patch_dim;
     int Pa  = cfg->audio_frame_dim;
@@ -210,9 +210,15 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     if (copy_txt > max_text) copy_txt = max_text;
 
     /* Bidirectional Any-to-Any Alignment (2026.12.29):
-       Even media records: [BOS] [TEXT] <MEDIA_START> [MEDIA...] <MEDIA_END> [EOS] (Generation / TTS)
-       Odd  media records: [BOS] <MEDIA_START> [MEDIA...] <MEDIA_END> [TEXT] [EOS] (Recognition / ASR!) */
-    int media_first = (has_media && ((rec_idx & 1U) == 1U)) ? 1 : 0;
+       force_order < 0: 50/50 alternation (even=Gen/TTS, odd=Recog/ASR)
+       force_order == 0: Text -> Media (conditional synthesis)
+       force_order == 1: Media -> Text (photo recognition / speech ASR) */
+    int media_first = 0;
+    if (has_media) {
+        if (force_order == 1)      media_first = 1;
+        else if (force_order == 0) media_first = 0;
+        else                       media_first = ((rec_idx & 1U) == 1U) ? 1 : 0;
+    }
 
     int pos = 0;
     mod[pos] = AMA10_MOD_TEXT;
@@ -339,6 +345,21 @@ void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
     out_item->kd_len = 0;
     out_item->kd_k = 0;
     out_item->kd_alpha = 0.0f;
+}
+
+void ama10_dataset_make_batch_item(const AMA10Dataset *ds, uint32_t rec_idx,
+                                   const AMA10Config *cfg,
+                                   int *mod, int *toks, int *tgts,
+                                   float *vis_in, float *vis_tgt, int *vis_has,
+                                   float *aud_in, float *aud_tgt, int *aud_has,
+                                   float *geo3d_in, float *geo3d_tgt, int *geo3d_has,
+                                   AMA10BatchItem *out_item) {
+    ama10_dataset_make_batch_item_ex(ds, rec_idx, cfg, -1,
+                                     mod, toks, tgts,
+                                     vis_in, vis_tgt, vis_has,
+                                     aud_in, aud_tgt, aud_has,
+                                     geo3d_in, geo3d_tgt, geo3d_has,
+                                     out_item);
 }
 
 /* ---------------- Sparse Top-K T2B-KD Teacher Shard (.ama10k) ---------------- */

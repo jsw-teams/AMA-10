@@ -230,6 +230,7 @@ int main(int argc, char **argv) {
     float lr_adamw = 3.0e-3f;
     float ema_decay = 0.0f;
     float kd_alpha = 0.65f;
+    float media_mix = 0.0f;
     const char *ckpt_path = "ama10_ckpt.ama10";
     const char *resume_path = NULL;
     const char *out_path = NULL;
@@ -274,6 +275,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ema") == 0 && i + 1 < argc) ema_decay = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--kd-shard") == 0 && i + 1 < argc) kd_path = argv[++i];
         else if (strcmp(argv[i], "--kd-alpha") == 0 && i + 1 < argc) kd_alpha = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--media-mix") == 0 && i + 1 < argc) media_mix = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) resume_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
@@ -516,6 +518,22 @@ int main(int argc, char **argv) {
         }
 
         uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
+        uint32_t *idx_txt = NULL, *idx_vis = NULL, *idx_aud = NULL, *idx_3d = NULL;
+        uint32_t n_txt_id = 0, n_vis_id = 0, n_aud_id = 0, n_3d_id = 0;
+        if (has_ds && media_mix > 0.0f && media_mix < 0.95f) {
+            idx_txt = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
+            idx_vis = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
+            idx_aud = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
+            idx_3d  = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
+            for (uint32_t ri = 0; ri < ds.n_records; ++ri) {
+                if (ds.records[ri].n_vis > 0)      idx_vis[n_vis_id++] = ri;
+                else if (ds.records[ri].n_aud > 0) idx_aud[n_aud_id++] = ri;
+                else if (ds.records[ri].n_3d  > 0) idx_3d[n_3d_id++]   = ri;
+                else                               idx_txt[n_txt_id++] = ri;
+            }
+            printf("[Train] Stratified Omni-Mix enabled (media_mix=%.2f | pool: txt=%u vis=%u aud=%u 3d=%u)\n",
+                   media_mix, n_txt_id, n_vis_id, n_aud_id, n_3d_id);
+        }
         AMA10Rng shuf_rng;
         uint64_t shuf_seed = m.cfg.seed ^ 0x55AAULL;
         if (resume_path) {
@@ -544,9 +562,25 @@ int main(int argc, char **argv) {
 
             for (int ac = 0; ac < grad_accum; ++ac) {
                 for (int b = 0; b < batch_size; ++b) {
-                    batch_ids[b] = has_ds
-                        ? (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records)
-                        : (uint32_t)(((s - 1) * grad_accum + ac) * batch_size + b);
+                    if (!has_ds) {
+                        batch_ids[b] = (uint32_t)(((s - 1) * grad_accum + ac) * batch_size + b);
+                    } else if (idx_txt && n_txt_id > 0) {
+                        float u = ama10_rng_uniform(&shuf_rng);
+                        /* Split media_mix into 38% 1080P Vision + 38% 16kHz Speech + 24% 3D */
+                        float p_vis = media_mix * (n_vis_id > 0 ? 0.38f : 0.0f);
+                        float p_aud = media_mix * (n_aud_id > 0 ? 0.38f : 0.0f);
+                        float p_3d  = media_mix * (n_3d_id  > 0 ? 0.24f : 0.0f);
+                        if (u < p_vis)
+                            batch_ids[b] = idx_vis[ama10_rng_u64(&shuf_rng) % n_vis_id];
+                        else if (u < p_vis + p_aud)
+                            batch_ids[b] = idx_aud[ama10_rng_u64(&shuf_rng) % n_aud_id];
+                        else if (u < p_vis + p_aud + p_3d)
+                            batch_ids[b] = idx_3d[ama10_rng_u64(&shuf_rng) % n_3d_id];
+                        else
+                            batch_ids[b] = idx_txt[ama10_rng_u64(&shuf_rng) % n_txt_id];
+                    } else {
+                        batch_ids[b] = (uint32_t)(ama10_rng_u64(&shuf_rng) % ds.n_records);
+                    }
                 }
 
                 double m_tot = 0.0, m_txt = 0.0, m_mtp = 0.0, m_vis = 0.0, m_aud = 0.0, m_3d = 0.0, m_jepa = 0.0, m_rat = 0.0;
@@ -800,6 +834,7 @@ int main(int argc, char **argv) {
         }
 
         free(batch_ids);
+        free(idx_txt); free(idx_vis); free(idx_aud); free(idx_3d);
         if (use_batched_gpu) {
             ama10_batch_workspace_free(&batch_ws);
             free(batch_items);

@@ -139,7 +139,7 @@ static float flow_head_step(const AMA10FlowHead *fh,
     }
 
     /* Stage B: Variance-matched bounded residual flow input */
-    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : AMA10_SRRF_SIGMA;
+    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : ((P == 64) ? 0.03f : AMA10_SRRF_SIGMA);
     flow_time_embedding(tau, t_emb, D);
     for (int i = 0; i < P; ++i) {
         float r1 = y_target[i] - mu_hat[i];
@@ -257,7 +257,7 @@ void ama10_flow_sample(const AMA10FlowHead *head, const float *cond,
     }
 
     /* Stage B: Singularity-free bounded Heun residual relaxation (zero 1/(1-t) explosion!) */
-    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : AMA10_SRRF_SIGMA;
+    float srrf_sigma = (P == 32) ? AMA10_SRRF_SIGMA_AUD : ((P == 64) ? 0.03f : AMA10_SRRF_SIGMA);
     for (int i = 0; i < P; ++i) r[i] = srrf_sigma * ama10_rng_normal(rng);
 
     float dt = 1.0f / (float)steps;
@@ -1228,9 +1228,10 @@ AMA10LossReport ama10_model_forward_backward(AMA10Model *m, const AMA10BatchItem
             const float *prev2_as = (t >= 1 && item->mod && item->mod[t] == AMA10_MOD_AUDIO &&
                                      item->mod[t - 1] == AMA10_MOD_AUDIO && item->aud_in)
                                   ? (aud_spec_in + (size_t)(t - 1) * Pa) : NULL;
+            float aud_df = (Pa == 64) ? 0.025f : AMA10_DF_SIGMA_AUD;
             sum_a += flow_head_step(&m->aud_flow, at_spec,
                                     m->o_out_buf + (size_t)t * D,
-                                    prev_as, prev2_as, AMA10_DF_SIGMA_AUD,
+                                    prev_as, prev2_as, aud_df,
                                     tau, noise, inv_na, run_backward,
                                     run_backward ? (do_out + (size_t)t * D) : NULL);
         }
@@ -1753,8 +1754,9 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                 for (int i = 0; i < Pv; ++i) noise[i] = ama10_rng_normal(&local_rng);
                 if (use_vdct) ama10_vision_patch_to_dct(it->vis_target + (size_t)t * Pv, vt_spec, vside);
                 else memcpy(vt_spec, it->vis_target + (size_t)t * Pv, (size_t)Pv * sizeof(float));
-                int p1 = vis_raster_left_idx(v_p, 4);
-                int p2 = vis_raster_top_idx(v_p, 4);
+                int vgw = (Pv >= 192) ? 16 : 4;
+                int p1 = vis_raster_left_idx(v_p, vgw);
+                int p2 = vis_raster_top_idx(v_p, vgw);
                 int t1 = v_start + p1 + 1;
                 int t2 = v_start + p2 + 1;
                 const float *prev_vs  = (p1 >= 0 && t1 >= 0 && t1 < Tb && it->mod &&
@@ -1788,8 +1790,9 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
                 const float *prev2_as = (t >= 1 && it->mod && it->mod[t] == AMA10_MOD_AUDIO &&
                                          it->mod[t - 1] == AMA10_MOD_AUDIO && it->aud_in)
                                       ? (ws->aud_spec_cat + (size_t)(toff + t - 1) * Pa) : NULL;
+                float aud_df = (Pa == 64) ? 0.025f : AMA10_DF_SIGMA_AUD;
                 sa += flow_head_step(&wk->aud_flow, at_spec, o_out_b + (size_t)t * D,
-                                     prev_as, prev2_as, AMA10_DF_SIGMA_AUD,
+                                     prev_as, prev2_as, aud_df,
                                      tau, noise, inv_na, run_backward,
                                      run_backward ? (do_b + (size_t)t * D) : NULL);
             }
@@ -2345,9 +2348,10 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
                           f > 1 ? prev2_spec : NULL,
                           spec_tmp, flow_steps, &rng);
         ama10_idct1d_ortho(spec_tmp, frame, Pa);
+        float a_lim = is_logmel ? 1.0f : 0.98f;
         for (int j = 0; j < Pa; ++j) {
-            if (frame[j] < -0.98f) frame[j] = -0.98f;
-            if (frame[j] >  0.98f) frame[j] =  0.98f;
+            if (frame[j] < -a_lim) frame[j] = -a_lim;
+            if (frame[j] >  a_lim) frame[j] =  a_lim;
         }
         ama10_dct1d_ortho(frame, spec_tmp, Pa);
         if (f > 0) memcpy(prev2_spec, prev_spec, (size_t)Pa * sizeof(float));
