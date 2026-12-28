@@ -348,6 +348,8 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
     int   *geo3d_has = (int *)calloc((size_t)max_T, sizeof(int));
 
     double sum_ce = 0.0, sum_jepa = 0.0, sum_ratio = 0.0;
+    double sum_ce_txt = 0.0, sum_ce_enzh = 0.0, sum_ce_29g = 0.0, sum_ce_med = 0.0;
+    int n_ce_txt = 0, n_ce_enzh = 0, n_ce_29g = 0, n_ce_med = 0;
     double sum_vrec_mse = 0.0, sum_arec_mse = 0.0, sum_asig_pow = 0.0, sum_3d_mse = 0.0;
     double sum_vfr_mse = 0.0, sum_vfr_ssim = 0.0, sum_afr_lsd = 0.0, sum_afr_corr = 0.0, sum_3d_cd = 0.0;
     int n_ce = 0, n_vrec = 0, n_arec = 0, n_3drec = 0;
@@ -391,6 +393,16 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         sum_jepa  += (double)r.jepa_loss;
         sum_ratio += (double)r.actual_chunk_ratio;
         n_ce++;
+        {
+            const AMA10DataRecord *dr = &val_ds->records[rec_idx];
+            if (dr->n_vis == 0 && dr->n_aud == 0 && dr->n_3d == 0) {
+                sum_ce_txt += (double)r.text_ce_loss; n_ce_txt++;
+                if (dr->lang_id <= 1) { sum_ce_enzh += (double)r.text_ce_loss; n_ce_enzh++; }
+                else                  { sum_ce_29g  += (double)r.text_ce_loss; n_ce_29g++;  }
+            } else {
+                sum_ce_med += (double)r.text_ce_loss; n_ce_med++;
+            }
+        }
 
         if (r.vision_flow_loss > 0.0f && n_vrec < 32) {
             int seen = 0, v_start = -1, v_p = 0;
@@ -624,7 +636,7 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                     int *vmask = (int *)calloc((size_t)n_use, sizeof(int));
                     int n_ctx = is_1080p ? 64 : (n_use / 2);
                     for (int p = 0; p < n_ctx; ++p) vmask[p] = 1;
-                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    int ode_s = m->cfg.flow_steps >= 16 ? m->cfg.flow_steps : 16;
                     ama10_transfusion_sample(&m->vis_tf, gt_p, vmask, n_use,
                                              m->o_out_buf, pref_txt, pr_p, ode_s, &live_rng);
                     free(vmask);
@@ -738,7 +750,7 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                     int *amask = (int *)calloc((size_t)n_use, sizeof(int));
                     int n_ctx = n_use >= 16 ? 8 : (n_use / 4);
                     for (int f = 0; f < n_ctx; ++f) amask[f] = 1;
-                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    int ode_s = m->cfg.flow_steps >= 16 ? m->cfg.flow_steps : 16;
                     ama10_transfusion_sample(&m->aud_tf, gt_m, amask, n_use,
                                              m->o_out_buf, pref_txt, pr_m, ode_s, &live_rng);
                     free(amask);
@@ -778,8 +790,8 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                     }
                 }
                 if (is_lm) {
-                    ama10_logmel_to_wav_griffin_lim(gt_m, n_use, Pa, 16000, 512, hop, 16, gt_w, ns);
-                    ama10_logmel_to_wav_griffin_lim(pr_m, n_use, Pa, 16000, 512, hop, 16, pr_w, ns);
+                    ama10_logmel_to_wav_griffin_lim(gt_m, n_use, Pa, 16000, 512, hop, 24, gt_w, ns);
+                    ama10_logmel_to_wav_griffin_lim(pr_m, n_use, Pa, 16000, 512, hop, 24, pr_w, ns);
                 } else {
                     for (int i = 0; i < ns; ++i) {
                         if (wa1[i] > 1e-6f) gt_w[i] /= wa1[i];
@@ -831,7 +843,7 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                     int *gmask = (int *)calloc((size_t)n_use, sizeof(int));
                     int n_ctx = n_use >= 8 ? 4 : (n_use / 4);
                     for (int p = 0; p < n_ctx; ++p) gmask[p] = 1;
-                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    int ode_s = m->cfg.flow_steps >= 16 ? m->cfg.flow_steps : 16;
                     ama10_transfusion_sample(&m->geo3d_tf, gt_p, gmask, n_use,
                                              m->o_out_buf, pref_txt, pr_p, ode_s, &live_rng);
                     free(gmask);
@@ -876,6 +888,12 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         rep.val_jepa_loss    = (float)(sum_jepa / (double)n_ce);
         rep.mean_chunk_ratio = (float)(sum_ratio / (double)n_ce);
         rep.chunker_healthy  = (rep.mean_chunk_ratio >= 0.15f && rep.mean_chunk_ratio <= 0.80f) ? 1 : 0;
+        printf("  [Val BPB Breakdown] All=%.3f | TextOnly=%.3f (EN+ZH=%.3f, 29G=%.3f) | MediaTxt=%.3f\n",
+               rep.val_utf8_bpb,
+               n_ce_txt  > 0 ? (sum_ce_txt  / (n_ce_txt  * 0.69314718)) : 0.0,
+               n_ce_enzh > 0 ? (sum_ce_enzh / (n_ce_enzh * 0.69314718)) : 0.0,
+               n_ce_29g  > 0 ? (sum_ce_29g  / (n_ce_29g  * 0.69314718)) : 0.0,
+               n_ce_med  > 0 ? (sum_ce_med  / (n_ce_med  * 0.69314718)) : 0.0);
     }
     if (n_vrec > 0) {
         rep.val_vision_psnr_db = (float)(10.0 * log10(4.0 / ((sum_vrec_mse / (double)n_vrec) + 1e-8)));

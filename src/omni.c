@@ -1078,6 +1078,10 @@ static float ama10_ce_t2bkd_forward_backward(float *dlogits, const float *logits
     return (float)(total_loss / sum_w);
 }
 
+static int g_ama10_freeze_core = 0;
+void ama10_set_freeze_core(int freeze) { g_ama10_freeze_core = freeze ? 1 : 0; }
+int  ama10_get_freeze_core(void)       { return g_ama10_freeze_core; }
+
 /* Helper: run Parallel Spectral-Transfusion Flow step for one media item (Vision / Audio / 3D) */
 static float run_item_transfusion(const AMA10TransfusionHead *tf,
                                   const AMA10BatchItem *it,
@@ -1112,7 +1116,8 @@ static float run_item_transfusion(const AMA10TransfusionHead *tf,
     }
     if (T_txt == 0) { t_map[0] = 0; T_txt = 1; }
     float *txt_h  = ama10_alloc_f32((size_t)T_txt * (size_t)D);
-    float *dtxt_h = run_backward ? ama10_alloc_f32((size_t)T_txt * (size_t)D) : NULL;
+    int prop_core = (run_backward && do_b && !g_ama10_freeze_core) ? 1 : 0;
+    float *dtxt_h = prop_core ? ama10_alloc_f32((size_t)T_txt * (size_t)D) : NULL;
     for (int i = 0; i < T_txt; ++i) {
         memcpy(txt_h + (size_t)i * D, o_out_b + (size_t)t_map[i] * D, (size_t)D * sizeof(float));
     }
@@ -1121,16 +1126,19 @@ static float run_item_transfusion(const AMA10TransfusionHead *tf,
     if (prefix_ctx_n > 0 && prefix_ctx_n < n_media && ama10_rng_uniform(frng) < 0.50f) {
         for (int i = 0; i < prefix_ctx_n; ++i) mask[i] = 1;
     }
-    float tau = 0.05f + 0.90f * ama10_rng_uniform(frng);
+    /* 25% pure-noise tau=0.0 training + 75% noisy-weighted tau in (0, 0.92] -> rock-solid tau=0 synthesis! */
+    float u_tau = ama10_rng_uniform(frng);
+    float tau = (u_tau < 0.25f) ? 0.0f : (0.92f * powf((u_tau - 0.25f) / 0.75f, 1.35f));
     for (int i = 0; i < n_media * P; ++i) noise[i] = ama10_rng_normal(frng);
 
     float loss = ama10_transfusion_step(tf, x1, mask, n_media, txt_h, T_txt,
                                         tau, noise, 1.0f, run_backward, dtxt_h);
-    if (run_backward && do_b && dtxt_h) {
+    if (prop_core && dtxt_h) {
+        /* Gentle 0.15x grounding scale prevents flow heads from perturbing pretrained 31-lang Core! */
         for (int i = 0; i < T_txt; ++i) {
             float *dst = do_b + (size_t)t_map[i] * D;
             const float *src = dtxt_h + (size_t)i * D;
-            for (int d = 0; d < D; ++d) dst[d] += src[d];
+            for (int d = 0; d < D; ++d) dst[d] += 0.15f * src[d];
         }
     }
     free(x1); free(noise); free(mask); free(t_map); free(txt_h); free(dtxt_h);
@@ -2060,8 +2068,8 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
         }
     }
 
-    /* Stage 5: Full Batched Analytical Backward Pass */
-    if (run_backward) {
+    /* Stage 5: Full Batched Analytical Backward Pass (skipped entirely when --freeze-core is active!) */
+    if (run_backward && !g_ama10_freeze_core) {
         /* 5A. Batched RTX 4050 GPU LM + MTP-3 Heads Backward -> Byte-GDN Decoder Backward */
         ama10_linear_backward(do_out_cat, m->dw_lm, NULL, dlogits_cat, ws->o_out_cat, m->w_lm,
                               T_total, D, V, 0, 0);
@@ -2299,6 +2307,17 @@ AMA10LossReport ama10_model_batch_forward_backward(AMA10Model *m,
     avg.geo3d_flow_loss    = cnt_3d  > 0 ? (float)(sum_3d  / (double)cnt_3d)  : 0.0f;
     avg.actual_chunk_ratio = (float)(sum_rat / (double)B);
     avg.n_chunks           = M_total / B;
+    if (run_backward && g_ama10_freeze_core) {
+        /* Scale Transfusion head gradients by 1/B cleanly while keeping all Core grads strictly 0 */
+        float inv_b = 1.0f / (float)B;
+        for (size_t pi = 0; pi < m->params.count; ++pi) {
+            if (strncmp(m->params.items[pi].name, "tf.", 3) == 0) {
+                float *gp = m->params.items[pi].grad;
+                size_t nn = m->params.items[pi].numel;
+                for (size_t j = 0; j < nn; ++j) gp[j] *= inv_b;
+            }
+        }
+    }
     if (out_vis_cnt) *out_vis_cnt = cnt_vis;
     if (out_aud_cnt) *out_aud_cnt = cnt_aud;
     if (out_sum_T)   *out_sum_T   = T_total;
@@ -2401,7 +2420,7 @@ int ama10_generate_image_ppm(AMA10Model *m, const char *prompt_utf8,
         item.mod = mods;
         item.tokens = toks;
         ama10_model_forward_backward(m, &item, recurrent_steps, 0, 0);
-        int ode_steps = flow_steps >= 8 ? flow_steps : 12;
+        int ode_steps = flow_steps >= 16 ? flow_steps : 16;
         ama10_transfusion_sample(&m->vis_tf, NULL, NULL, n_patches,
                                  m->o_out_buf, n, patches, ode_steps, &rng);
     } else {
@@ -2553,7 +2572,7 @@ int ama10_generate_audio_wav(AMA10Model *m, const char *prompt_utf8,
         item.mod = mods;
         item.tokens = toks;
         ama10_model_forward_backward(m, &item, recurrent_steps, 0, 0);
-        int ode_steps = flow_steps >= 8 ? flow_steps : 12;
+        int ode_steps = flow_steps >= 16 ? flow_steps : 16;
         float *all_f = is_logmel ? mel_seq : ama10_alloc_f32((size_t)n_frames * (size_t)Pa);
         ama10_transfusion_sample(&m->aud_tf, NULL, NULL, n_frames,
                                  m->o_out_buf, n, all_f, ode_steps, &rng);
@@ -2690,7 +2709,7 @@ int ama10_generate_3d_ply(AMA10Model *m, const char *prompt_utf8,
         item.mod = mods;
         item.tokens = toks;
         ama10_model_forward_backward(m, &item, recurrent_steps, 0, 0);
-        int ode_steps = flow_steps >= 8 ? flow_steps : 12;
+        int ode_steps = flow_steps >= 16 ? flow_steps : 16;
         ama10_transfusion_sample(&m->geo3d_tf, NULL, NULL, n_patches,
                                  m->o_out_buf, n, all_pts, ode_steps, &rng);
         actual_p = n_patches;

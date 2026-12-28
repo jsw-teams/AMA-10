@@ -1114,66 +1114,73 @@ static void test_inject_jepa_hkv_and_logmel(void) {
     free(hd_in); free(hd_out); free(hd_tiles);
 }
 
-/* 14. Unified Parallel Spectral-Transfusion Flow Analytical Gradcheck, Upcycling & AMA10FP6 */
+/* 14. Unified Parallel Spectral-Transfusion Flow Analytical Gradcheck (2D Seam + 1D Delta + DW Conv) & AMA10FP6 */
 static void test_transfusion_gradcheck_and_fp6(void) {
     printf("\n[Test 14] Parallel 2D/1D/3D Spectral-Transfusion Analytical Gradcheck & AMA10FP6\n");
-    AMA10Rng rng; ama10_rng_seed(&rng, 20261230ULL);
-    AMA10ParamList pl; ama10_param_list_init(&pl);
-    AMA10TransfusionHead tf;
-    int P = 6, C = 12, D = 8, H = 2, F = 16, NL = 2, N = 4, T_txt = 3;
-    ama10_transfusion_init(&tf, P, C, D, H, F, NL, 2, "tf.test", &pl, &rng);
+    AMA10Rng rng; ama10_rng_seed(&rng, 20261231ULL);
+    /* Test BOTH 2D Vision (P=12=2x2x3, grid_w=2 -> exercises 2D 3x3 DW conv + 2D Seam Continuity Loss!)
+       AND 1D Speech/3D (P=6, grid_w=0 -> exercises 1D k=3 DW conv + 1D Temporal-Delta Loss!) */
+    for (int mode = 0; mode < 2; ++mode) {
+        AMA10ParamList pl; ama10_param_list_init(&pl);
+        AMA10TransfusionHead tf;
+        int P = (mode == 0) ? 12 : 6;
+        int gw = (mode == 0) ? 2 : 0;
+        int C = 12, D = 8, H = 2, F = 16, NL = 2, N = 4, T_txt = 3;
+        ama10_transfusion_init(&tf, P, C, D, H, F, NL, gw, "tf.test", &pl, &rng);
 
-    float *x1    = ama10_alloc_f32((size_t)N * P);
-    float *noise = ama10_alloc_f32((size_t)N * P);
-    float *txt_h = ama10_alloc_f32((size_t)T_txt * C);
-    float *dtxt  = ama10_alloc_f32((size_t)T_txt * C);
-    int mask[4]  = { 1, 0, 0, 0 };
-    for (int i = 0; i < N * P; ++i) { x1[i] = 0.5f * ama10_rng_normal(&rng); noise[i] = 0.5f * ama10_rng_normal(&rng); }
-    for (int i = 0; i < T_txt * C; ++i) txt_h[i] = 0.5f * ama10_rng_normal(&rng);
-    float tau = 0.37f;
+        float *x1    = ama10_alloc_f32((size_t)N * P);
+        float *noise = ama10_alloc_f32((size_t)N * P);
+        float *txt_h = ama10_alloc_f32((size_t)T_txt * C);
+        float *dtxt  = ama10_alloc_f32((size_t)T_txt * C);
+        int mask[4]  = { 1, 0, 0, 0 };
+        for (int i = 0; i < N * P; ++i) { x1[i] = 0.5f * ama10_rng_normal(&rng); noise[i] = 0.5f * ama10_rng_normal(&rng); }
+        for (int i = 0; i < T_txt * C; ++i) txt_h[i] = 0.5f * ama10_rng_normal(&rng);
+        float tau = (mode == 0) ? 0.0f : 0.37f;
 
-    ama10_param_zero_grad(&pl);
-    float base_l = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 1, dtxt);
-    float max_err = 0.0f;
-    float eps = 2e-3f;
-    /* Check analytical gradients across output head, cross-attention, self-attention, AdaLN, input proj */
-    size_t check_pids[6] = { 0, 2, 5, 11, 16, pl.count - 2 };
-    for (int ci = 0; ci < 6; ++ci) {
-        size_t pid = check_pids[ci] % pl.count;
-        AMA10Param *p = &pl.items[pid];
-        for (size_t k = 0; k < p->numel && k < 3; ++k) {
-            float orig = p->data[k];
-            float ana  = p->grad[k];
-            p->data[k] = orig + eps;
-            float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
-            p->data[k] = orig - eps;
-            float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
-            p->data[k] = orig;
-            float num = (lp - lm) / (2.0f * eps);
-            float err = fabsf(ana - num);
-            if (err > max_err) max_err = err;
+        ama10_param_zero_grad(&pl);
+        float base_l = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 1, dtxt);
+        float max_err = 0.0f;
+        float eps = 2e-3f;
+        /* Check w_in, w_sp (index 4!), w_ada1, wx_k cross-attn, w_down, w_out */
+        size_t check_pids[7] = { 0, 4, 6, 12, 18, 22, pl.count - 2 };
+        for (int ci = 0; ci < 7; ++ci) {
+            size_t pid = check_pids[ci] % pl.count;
+            AMA10Param *p = &pl.items[pid];
+            for (size_t k = 0; k < p->numel && k < 3; ++k) {
+                float orig = p->data[k];
+                float ana  = p->grad[k];
+                p->data[k] = orig + eps;
+                float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+                p->data[k] = orig - eps;
+                float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+                p->data[k] = orig;
+                float num = (lp - lm) / (2.0f * eps);
+                float err = fabsf(ana - num);
+                if (err > max_err) max_err = err;
+            }
         }
+        float max_txt_err = 0.0f;
+        for (int k = 0; k < 6; ++k) {
+            float orig = txt_h[k];
+            float ana  = dtxt[k];
+            txt_h[k] = orig + eps;
+            float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+            txt_h[k] = orig - eps;
+            float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+            txt_h[k] = orig;
+            float err = fabsf(ana - (lp - lm) / (2.0f * eps));
+            if (err > max_txt_err) max_txt_err = err;
+        }
+        float *samp = ama10_alloc_f32((size_t)N * P);
+        ama10_transfusion_sample(&tf, x1, mask, N, txt_h, T_txt, samp, 6, &rng);
+        float ctx_diff = 0.0f;
+        for (int j = 0; j < P; ++j) ctx_diff += fabsf(samp[j] - x1[j]);
+        CHECK(base_l > 0.0f && max_err < 2e-3f && max_txt_err < 2e-3f && ctx_diff < 1e-6f,
+              "Transfusion %s analytical gradcheck exact (param_err=%.2e, d_txt_err=%.2e, ctx_lock=%.2e)",
+              mode == 0 ? "2D-Seam+DW3x3(tau=0)" : "1D-Delta+DWk3", max_err, max_txt_err, ctx_diff);
+        ama10_param_list_free(&pl);
+        free(x1); free(noise); free(txt_h); free(dtxt); free(samp);
     }
-    /* Check analytical gradient into AMA-10 Core d_txt_h */
-    float max_txt_err = 0.0f;
-    for (int k = 0; k < 6; ++k) {
-        float orig = txt_h[k];
-        float ana  = dtxt[k];
-        txt_h[k] = orig + eps;
-        float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
-        txt_h[k] = orig - eps;
-        float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
-        txt_h[k] = orig;
-        float err = fabsf(ana - (lp - lm) / (2.0f * eps));
-        if (err > max_txt_err) max_txt_err = err;
-    }
-    float *samp = ama10_alloc_f32((size_t)N * P);
-    ama10_transfusion_sample(&tf, x1, mask, N, txt_h, T_txt, samp, 6, &rng);
-    float ctx_diff = 0.0f;
-    for (int j = 0; j < P; ++j) ctx_diff += fabsf(samp[j] - x1[j]);
-    CHECK(base_l > 0.0f && max_err < 2e-3f && max_txt_err < 2e-3f && ctx_diff < 1e-6f,
-          "Transfusion analytical gradcheck exact (param_err=%.2e, d_txt_err=%.2e, ctx_lock=%.2e)",
-          max_err, max_txt_err, ctx_diff);
 
     /* Upcycle MICRO -> Transfusion + AMA10FP6 save/reload exactness */
     AMA10Config c0 = ama10_config_preset(AMA10_PRESET_MICRO);
@@ -1199,8 +1206,6 @@ static void test_transfusion_gradcheck_and_fp6(void) {
           m0.params.total_numel, m1.params.total_numel, wdiff);
 
     ama10_model_free(&m0); ama10_model_free(&m1); if (rc_l == 0) ama10_model_free(&m2);
-    ama10_param_list_free(&pl);
-    free(x1); free(noise); free(txt_h); free(dtxt); free(samp);
 }
 
 int main(void) {

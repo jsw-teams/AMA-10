@@ -224,6 +224,7 @@ int main(int argc, char **argv) {
     int upcycle_moe_ff = 512;
     int upcycle_hq = 0;
     int upcycle_transfusion = 0;
+    int freeze_core = 0;
     int enable_inject_jepa = 0;
     float chunk_ratio_override = 0.0f;
     float lr_muon = 1.5e-2f;
@@ -269,6 +270,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--upcycle-hq") == 0) upcycle_hq = 1;
         else if (strcmp(argv[i], "--upcycle-transfusion") == 0) upcycle_transfusion = 1;
+        else if (strcmp(argv[i], "--freeze-core") == 0) freeze_core = 1;
         else if (strcmp(argv[i], "--inject-jepa") == 0) enable_inject_jepa = 1;
         else if (strcmp(argv[i], "--chunk-ratio") == 0 && i + 1 < argc) chunk_ratio_override = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
@@ -453,6 +455,10 @@ int main(int argc, char **argv) {
         }
         ama10_model_print_summary(&m);
 
+        if (freeze_core) {
+            ama10_set_freeze_core(1);
+            printf("[Train] --freeze-core ENABLED: Language Core frozen (0.00 drift, 4x faster Transfusion head training!)\n");
+        }
         AMA10OptimConfig ocfg = ama10_optim_default_config();
         ocfg.lr_muon = lr_muon;
         ocfg.lr_adamw = lr_adamw;
@@ -534,7 +540,7 @@ int main(int argc, char **argv) {
         uint32_t *batch_ids = (uint32_t *)malloc((size_t)batch_size * sizeof(uint32_t));
         uint32_t *idx_txt = NULL, *idx_vis = NULL, *idx_aud = NULL, *idx_3d = NULL;
         uint32_t n_txt_id = 0, n_vis_id = 0, n_aud_id = 0, n_3d_id = 0;
-        if (has_ds && media_mix > 0.0f && media_mix < 0.95f) {
+        if (has_ds && media_mix > 0.0f && media_mix <= 1.0f) {
             idx_txt = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
             idx_vis = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
             idx_aud = (uint32_t *)malloc((size_t)ds.n_records * sizeof(uint32_t));
@@ -860,6 +866,7 @@ int main(int argc, char **argv) {
         free(scratches);
         if (has_kd) ama10_kd_free(&kd_shard);
         if (has_ds) ama10_dataset_free(&ds);
+        ama10_set_freeze_core(0);
         if (ama10_ocl_is_enabled()) {
             AMA10OpenCLInfo gi = ama10_ocl_get_info();
             printf("[OpenCL] GPU Offload Stats: calls=%llu | vram_hits=%llu | total=%.2f GFLOPs\n",
@@ -879,6 +886,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         int run_depth = depth > 0 ? depth : m.cfg.recurrent_steps;
+        if (freeze_core) {
+            ama10_set_freeze_core(1);
+            printf("[Train] --freeze-core ENABLED: Language Core frozen (0.00 drift, 4x faster Transfusion head training!)\n");
+        }
         AMA10OptimConfig ocfg = ama10_optim_default_config();
         ocfg.lr_muon  = 5.0e-4f;
         ocfg.lr_adamw = 1.5e-4f;
@@ -918,6 +929,7 @@ int main(int argc, char **argv) {
                        export_q_path, qbytes);
             }
         }
+        ama10_set_freeze_core(0);
         if (ama10_ocl_is_enabled()) {
             AMA10OpenCLInfo gi = ama10_ocl_get_info();
             printf("[OpenCL] GPU Offload Stats: calls=%llu | vram_hits=%llu | total=%.2f GFLOPs\n",

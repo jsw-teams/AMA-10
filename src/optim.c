@@ -220,10 +220,17 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
         if (!p->is_matrix_2d && p->numel > 500000) continue; /* handled in parallel below */
         float *w = p->data;
         const float *g = p->grad;
+        int has_nz = 0;
+        for (size_t j = 0; j < p->numel; ++j) { if (g[j] != 0.0f) { has_nz = 1; break; } }
+        if (!has_nz) continue;
         float *m = opt->m_buf[i];
         size_t n = p->numel;
 
         if (p->is_matrix_2d) {
+            /* Fast O(1) skip for frozen zero-grad matrices (e.g. --freeze-core Stage-A Transfusion!) */
+            int has_nz = 0;
+            for (size_t j = 0; j < n; ++j) { if (g[j] != 0.0f) { has_nz = 1; break; } }
+            if (!has_nz) continue;
             float lr = opt->cfg.lr_muon * lr_scale;
             float mu = opt->cfg.muon_momentum;
             float *upd = ama10_alloc_f32(n);
@@ -247,6 +254,9 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
             }
             free(upd);
         } else {
+            int has_nz = 0;
+            for (size_t j = 0; j < n; ++j) { if (g[j] != 0.0f) { has_nz = 1; break; } }
+            if (!has_nz) continue;
             float lr = opt->cfg.lr_adamw * lr_scale;
             float b1 = opt->cfg.beta1;
             float b2 = opt->cfg.beta2;
@@ -277,6 +287,9 @@ float ama10_optim_step(AMA10Optimizer *opt, AMA10ParamList *params, float lr_sca
         if (p->is_matrix_2d || p->numel <= 500000) continue;
         float *w = p->data;
         const float *g = p->grad;
+        int has_nz = 0;
+        for (size_t j = 0; j < p->numel; ++j) { if (g[j] != 0.0f) { has_nz = 1; break; } }
+        if (!has_nz) continue;
         float *m = opt->m_buf[i];
         float *v = opt->v_buf[i];
         int n = (int)p->numel;

@@ -152,6 +152,9 @@ int ama10_model_upcycle_hq(AMA10Model *dst, const AMA10Model *src,
                            int new_vis_dim, int new_aud_dim, int enable_inject_jepa);
 /* Attach Parallel 2D/1D/3D Spectral-Transfusion Flow Heads while preserving 100% of trained weights */
 int ama10_model_upcycle_transfusion(AMA10Model *dst, const AMA10Model *src);
+/* Modular Stage-A training control: when enabled (1), freezes language Core & skips Core backward! */
+void ama10_set_freeze_core(int freeze);
+int  ama10_get_freeze_core(void);
 int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
                                 int new_core_layers, int new_byte_enc_layers,
                                 int new_byte_dec_layers, int new_d_ff);

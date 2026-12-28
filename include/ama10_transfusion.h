@@ -25,6 +25,7 @@ extern "C" {
 #define AMA10_TF_MAX_LAYERS 6
 
 typedef struct {
+    float *w_sp,     *dw_sp;      /* [D, sp_k] Learned 2D 3x3 (k=9) or 1D k=3 depthwise neighbor conv */
     float *rms1,     *drms1;      /* [D] */
     float *w_ada1,   *dw_ada1;    /* [2*D, D] (gamma, beta) */
     float *b_ada1,   *db_ada1;    /* [2*D] */
@@ -57,6 +58,7 @@ typedef struct {
     int d_ff;        /* SwiGLU width (e.g. 512) */
     int n_layers;    /* DiT depth (e.g. 3) */
     int grid_w;      /* >0 for 2D grid (e.g. 16 for 16x9 1080P), 0 for 1D */
+    int sp_k;        /* Spatial/temporal depthwise kernel taps: 9 (2D 3x3) or 3 (1D k=3) */
 
     float *w_in,    *dw_in;       /* [D, P + 1] ([x_tau; mask]) */
     float *b_in,    *db_in;       /* [D] */
