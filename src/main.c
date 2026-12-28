@@ -1006,15 +1006,19 @@ int main(int argc, char **argv) {
 
         if (ppm_path) {
             int patch_side = (int)(sqrtf((float)(m.cfg.vision_patch_dim / 3)) + 0.5f);
-            if (ama10_generate_image_ppm(&m, prompt, 4, 4, patch_side,
+            int gw = (m.cfg.vision_patch_dim == 192) ? 16 : 4;
+            int gh = (m.cfg.vision_patch_dim == 192) ? 9  : 4;
+            if (ama10_generate_image_ppm(&m, prompt, gw, gh, patch_side,
                                          run_depth, m.cfg.flow_steps, 777ULL, ppm_path) == 0) {
-                printf("[Vision Out] Synthesized Rectified-Flow RGB image -> %s\n", ppm_path);
+                printf("[Vision Out] Synthesized Rectified-Flow RGB image (%dx%d grid) -> %s\n", gw, gh, ppm_path);
             }
         }
         if (wav_path) {
-            if (ama10_generate_audio_wav(&m, prompt, 16, 8000,
+            int n_af = (m.cfg.audio_frame_dim == 64) ? 64 : 16;
+            int sr   = (m.cfg.audio_frame_dim == 64) ? 16000 : 8000;
+            if (ama10_generate_audio_wav(&m, prompt, n_af, sr,
                                          run_depth, m.cfg.flow_steps, 888ULL, wav_path) == 0) {
-                printf("[Audio Out] Synthesized Rectified-Flow PCM audio -> %s\n", wav_path);
+                printf("[Audio Out] Synthesized Rectified-Flow %dHz audio -> %s\n", sr, wav_path);
             }
         }
         if (ply_path) {

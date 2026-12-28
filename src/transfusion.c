@@ -617,48 +617,46 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
     tf_forward_core(tf, x_in, N, txt_h, T_txt, tau, x1_hat, run_backward,
                     c_pool, c_pre, c_act, h_fin, h_no, inv_o, lc);
 
-    /* 1. Per-element MSE + 0.20 * SmoothL1 on unmasked tokens */
+    /* 1. True Velocity Rectified Flow Loss (v* = x1 - eps, Flux/SD3/Voicebox/F5-TTS):
+          Eliminates tau=0 posterior-mean waffle collapse & eliminates 1/(1-tau) ODE blowup! */
     double loss_sum = 0.0;
     float inv_el = 1.0f / (float)(n_unmasked * P);
-    float *dx1_hat = run_backward ? ama10_alloc_f32((size_t)N * (size_t)P) : NULL;
+    float *dv_hat = run_backward ? ama10_alloc_f32((size_t)N * (size_t)P) : NULL;
+    float omt = 1.0f - tau;
     for (int i = 0; i < N; ++i) {
         if (mask && mask[i]) continue;
         for (int j = 0; j < P; ++j) {
             size_t idx = (size_t)i * P + j;
-            float e = x1_hat[idx] - x1[idx];
+            float v_tgt = x1[idx] - noise[idx];
+            float e = x1_hat[idx] - v_tgt;
             float r = sqrtf(e * e + 1e-4f);
-            loss_sum += (double)(e * e + 0.20f * (r - 0.01f));
-            if (dx1_hat) {
-                dx1_hat[idx] = (2.0f * e + 0.20f * (e / r)) * inv_el * loss_scale;
+            loss_sum += (double)(e * e + 0.15f * (r - 0.01f));
+            if (dv_hat) {
+                dv_hat[idx] = (2.0f * e + 0.15f * (e / r)) * inv_el * loss_scale;
             }
         }
     }
     double total_loss = loss_sum * (double)inv_el;
 
-    /* 2. Exact Spatial-Boundary Seam Continuity Loss (2D 1080P Vision) or Temporal-Delta Loss (1D Speech/3D):
-       Mathematically eliminates 16x9 checkerboard seams & speech frame-to-frame jitter! */
-    if (tf->grid_w > 0 && N > 1) {
+    /* 2. Exact Lapped-Overlap Spatial Seam Loss (2D 1080P) or Temporal-Delta Loss (1D Speech/3D)
+          on implied clean state x1_pred = x_tau + (1 - tau) * v_hat (zero mode-collapse!) */
+    if (tf->grid_w > 0 && N > 1 && omt > 1e-4f) {
         int gw = tf->grid_w;
         int gh = N / gw;
         int side = (int)(sqrtf((float)(P / 3)) + 0.5f);
         if (side >= 2 && side * side * 3 == P && gw * gh == N) {
-            /* Match predicted inter-tile border jumps (right-vs-left & bottom-vs-top) to ground truth */
+            /* For 1080P lapped stride=120 / support=160 (side=8), px=6,7 physically overlap px=0,1! */
+            int ov = (side >= 8) ? 2 : 1;
             int n_edges = 0;
             for (int gy = 0; gy < gh; ++gy) {
                 for (int gx = 0; gx < gw; ++gx) {
                     int ia = gy * gw + gx;
-                    if (gx + 1 < gw) {
-                        int ib = ia + 1;
-                        if (!(mask && mask[ia] && mask[ib])) n_edges += side * 3;
-                    }
-                    if (gy + 1 < gh) {
-                        int ib = ia + gw;
-                        if (!(mask && mask[ia] && mask[ib])) n_edges += side * 3;
-                    }
+                    if (gx + 1 < gw && !(mask && mask[ia] && mask[ia + 1])) n_edges += side * ov * 3;
+                    if (gy + 1 < gh && !(mask && mask[ia] && mask[ia + gw])) n_edges += side * ov * 3;
                 }
             }
             if (n_edges > 0) {
-                const float lam_seam = 1.25f;
+                const float lam_seam = 0.25f;
                 float inv_se = lam_seam / (float)n_edges;
                 double seam_sum = 0.0;
                 for (int gy = 0; gy < gh; ++gy) {
@@ -670,17 +668,20 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
                             int mb = (mask && mask[ib]) ? 1 : 0;
                             if (!(ma && mb)) {
                                 for (int py = 0; py < side; ++py) {
-                                    for (int ch = 0; ch < 3; ++ch) {
-                                        size_t ja = (size_t)ia * P + (py * side + (side - 1)) * 3 + ch;
-                                        size_t jb = (size_t)ib * P + (py * side + 0) * 3 + ch;
-                                        float pa = ma ? x1[ja] : x1_hat[ja];
-                                        float pb = mb ? x1[jb] : x1_hat[jb];
-                                        float diff = (pb - pa) - (x1[jb] - x1[ja]);
-                                        seam_sum += (double)(diff * diff);
-                                        if (dx1_hat) {
-                                            float g = 2.0f * diff * inv_se * loss_scale;
-                                            if (!mb) dx1_hat[jb] += g;
-                                            if (!ma) dx1_hat[ja] -= g;
+                                    for (int o = 0; o < ov; ++o) {
+                                        int pxa = side - ov + o, pxb = o;
+                                        for (int ch = 0; ch < 3; ++ch) {
+                                            size_t ja = (size_t)ia * P + (py * side + pxa) * 3 + ch;
+                                            size_t jb = (size_t)ib * P + (py * side + pxb) * 3 + ch;
+                                            float pa = ma ? x1[ja] : (x_in[(size_t)ia * (P + 1) + (py * side + pxa) * 3 + ch] + omt * x1_hat[ja]);
+                                            float pb = mb ? x1[jb] : (x_in[(size_t)ib * (P + 1) + (py * side + pxb) * 3 + ch] + omt * x1_hat[jb]);
+                                            float diff = (pb - pa) - (x1[jb] - x1[ja]);
+                                            seam_sum += (double)(diff * diff);
+                                            if (dv_hat) {
+                                                float g = 2.0f * diff * inv_se * omt * loss_scale;
+                                                if (!mb) dv_hat[jb] += g;
+                                                if (!ma) dv_hat[ja] -= g;
+                                            }
                                         }
                                     }
                                 }
@@ -691,17 +692,20 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
                             int mb = (mask && mask[ib]) ? 1 : 0;
                             if (!(ma && mb)) {
                                 for (int px = 0; px < side; ++px) {
-                                    for (int ch = 0; ch < 3; ++ch) {
-                                        size_t ja = (size_t)ia * P + ((side - 1) * side + px) * 3 + ch;
-                                        size_t jb = (size_t)ib * P + (0 * side + px) * 3 + ch;
-                                        float pa = ma ? x1[ja] : x1_hat[ja];
-                                        float pb = mb ? x1[jb] : x1_hat[jb];
-                                        float diff = (pb - pa) - (x1[jb] - x1[ja]);
-                                        seam_sum += (double)(diff * diff);
-                                        if (dx1_hat) {
-                                            float g = 2.0f * diff * inv_se * loss_scale;
-                                            if (!mb) dx1_hat[jb] += g;
-                                            if (!ma) dx1_hat[ja] -= g;
+                                    for (int o = 0; o < ov; ++o) {
+                                        int pya = side - ov + o, pyb = o;
+                                        for (int ch = 0; ch < 3; ++ch) {
+                                            size_t ja = (size_t)ia * P + (pya * side + px) * 3 + ch;
+                                            size_t jb = (size_t)ib * P + (pyb * side + px) * 3 + ch;
+                                            float pa = ma ? x1[ja] : (x_in[(size_t)ia * (P + 1) + (pya * side + px) * 3 + ch] + omt * x1_hat[ja]);
+                                            float pb = mb ? x1[jb] : (x_in[(size_t)ib * (P + 1) + (pyb * side + px) * 3 + ch] + omt * x1_hat[jb]);
+                                            float diff = (pb - pa) - (x1[jb] - x1[ja]);
+                                            seam_sum += (double)(diff * diff);
+                                            if (dv_hat) {
+                                                float g = 2.0f * diff * inv_se * omt * loss_scale;
+                                                if (!mb) dv_hat[jb] += g;
+                                                if (!ma) dv_hat[ja] -= g;
+                                            }
                                         }
                                     }
                                 }
@@ -712,14 +716,13 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
                 total_loss += seam_sum * (double)inv_se;
             }
         }
-    } else if (N > 1) {
-        /* 1D Speech / 3D First-Order Temporal/Sequential Delta Consistency Loss */
+    } else if (N > 1 && omt > 1e-4f) {
         int n_pairs = 0;
         for (int i = 1; i < N; ++i) {
             if (!(mask && mask[i] && mask[i - 1])) n_pairs++;
         }
         if (n_pairs > 0) {
-            const float lam_dt = 0.80f;
+            const float lam_dt = 0.45f;
             float inv_dt = lam_dt / (float)(n_pairs * P);
             double dt_sum = 0.0;
             for (int i = 1; i < N; ++i) {
@@ -729,14 +732,14 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
                 for (int j = 0; j < P; ++j) {
                     size_t j0 = (size_t)(i - 1) * P + j;
                     size_t j1 = (size_t)i * P + j;
-                    float p0 = m0 ? x1[j0] : x1_hat[j0];
-                    float p1 = m1 ? x1[j1] : x1_hat[j1];
+                    float p0 = m0 ? x1[j0] : (x_in[(size_t)(i - 1) * (P + 1) + j] + omt * x1_hat[j0]);
+                    float p1 = m1 ? x1[j1] : (x_in[(size_t)i * (P + 1) + j] + omt * x1_hat[j1]);
                     float diff = (p1 - p0) - (x1[j1] - x1[j0]);
                     dt_sum += (double)(diff * diff);
-                    if (dx1_hat) {
-                        float g = 2.0f * diff * inv_dt * loss_scale;
-                        if (!m1) dx1_hat[j1] += g;
-                        if (!m0) dx1_hat[j0] -= g;
+                    if (dv_hat) {
+                        float g = 2.0f * diff * inv_dt * omt * loss_scale;
+                        if (!m1) dv_hat[j1] += g;
+                        if (!m0) dv_hat[j0] -= g;
                     }
                 }
             }
@@ -751,7 +754,7 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
         float *dh     = ama10_alloc_f32((size_t)N * D);
         float *dh_sp  = ama10_alloc_f32((size_t)N * D);
         float *dc_act = ama10_alloc_f32((size_t)D);
-        ama10_linear_backward(dh_no, tf->dw_out, tf->db_out, dx1_hat, h_no, tf->w_out, N, D, P, 0, 0);
+        ama10_linear_backward(dh_no, tf->dw_out, tf->db_out, dv_hat, h_no, tf->w_out, N, D, P, 0, 0);
         ama10_rmsnorm_backward(dh, tf->drms_out, dh_no, h_fin, tf->rms_out, inv_o, N, D);
 
         float *dff_m = ama10_alloc_f32((size_t)N * F);
@@ -861,7 +864,7 @@ float ama10_transfusion_step(const AMA10TransfusionHead *tf,
 
     free(x_in);
     free(x1_hat);
-    free(dx1_hat);
+    free(dv_hat);
     return loss;
 }
 
@@ -870,82 +873,62 @@ void ama10_transfusion_sample(const AMA10TransfusionHead *tf,
                               const float *txt_h, int T_txt,
                               float *out_x, int steps, AMA10Rng *rng) {
     if (!tf->enabled || N <= 0 || T_txt <= 0) return;
-    if (steps < 4) steps = 12;
+    if (steps < 4) steps = 16;
     int P = tf->patch_dim;
+    int C = tf->cond_dim;
 
-    float *x      = ama10_alloc_f32((size_t)N * (size_t)P);
-    float *x_in   = ama10_alloc_f32((size_t)N * (size_t)(P + 1));
-    float *x1_hat = ama10_alloc_f32((size_t)N * (size_t)P);
+    float *x        = ama10_alloc_f32((size_t)N * (size_t)P);
+    float *x_in     = ama10_alloc_f32((size_t)N * (size_t)(P + 1));
+    float *v_cond   = ama10_alloc_f32((size_t)N * (size_t)P);
+    float *v_uncond = ama10_alloc_f32((size_t)N * (size_t)P);
+    float *zero_txt = ama10_alloc_f32((size_t)T_txt * (size_t)C);
 
+    int has_ctx = 0;
     for (int i = 0; i < N; ++i) {
         if (mask && mask[i] && x_ctx) {
             memcpy(x + (size_t)i * P, x_ctx + (size_t)i * P, (size_t)P * sizeof(float));
+            has_ctx = 1;
         } else {
             for (int j = 0; j < P; ++j) x[(size_t)i * P + j] = ama10_rng_normal(rng);
         }
     }
 
-    /* Multi-Scale Spatially Correlated Initial Noise for 2D Vision (eliminates tile-sign checkerboard!) */
-    if (tf->grid_w > 0 && N >= tf->grid_w) {
-        int gw = tf->grid_w, gh = N / gw;
-        float *sm = ama10_alloc_f32((size_t)N * (size_t)P);
-        for (int gy = 0; gy < gh; ++gy) {
-            for (int gx = 0; gx < gw; ++gx) {
-                int i = gy * gw + gx;
-                if (mask && mask[i]) continue;
-                int cnt = 0;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    int ny = gy + dy; if (ny < 0 || ny >= gh) continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int nx = gx + dx; if (nx < 0 || nx >= gw) continue;
-                        int ni = ny * gw + nx;
-                        if (mask && mask[ni]) continue;
-                        for (int j = 0; j < P; ++j) sm[(size_t)i * P + j] += x[(size_t)ni * P + j];
-                        cnt++;
-                    }
-                }
-                if (cnt > 0) {
-                    float inv_c = 1.0f / sqrtf((float)cnt);
-                    for (int j = 0; j < P; ++j) {
-                        x[(size_t)i * P + j] = 0.65f * (sm[(size_t)i * P + j] * inv_c) + 0.35f * x[(size_t)i * P + j];
-                    }
-                }
-            }
-        }
-        free(sm);
-    }
-
+    /* Singularity-Free Velocity Rectified Flow ODE + Classifier-Free Guidance (CFG)!
+       x_{t+dt} = x_t + dt * [ v_uncond + s_cfg * (v_cond - v_uncond) ], zero 1/(1-t) blowup! */
+    float s_cfg = has_ctx ? 1.5f : 2.2f;
+    float dt = 1.0f / (float)steps;
     for (int s = 0; s < steps; ++s) {
-        float tau0 = (float)s / (float)steps;
-        float tau1 = (float)(s + 1) / (float)steps;
-        float dt   = tau1 - tau0;
+        float tau0 = (float)s * dt;
         for (int i = 0; i < N; ++i) {
             float *dst = x_in + (size_t)i * (P + 1);
             memcpy(dst, x + (size_t)i * P, (size_t)P * sizeof(float));
             dst[P] = (mask && mask[i]) ? 1.0f : 0.0f;
         }
-        tf_forward_core(tf, x_in, N, txt_h, T_txt, tau0, x1_hat, 0,
-                        NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-        float denom = (1.0f - tau0) > 0.08f ? (1.0f - tau0) : 0.08f;
+        tf_forward_core(tf, x_in, N, txt_h,    T_txt, tau0, v_cond,   0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        tf_forward_core(tf, x_in, N, zero_txt, T_txt, tau0, v_uncond, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         for (int i = 0; i < N; ++i) {
             if (mask && mask[i]) continue;
             for (int j = 0; j < P; ++j) {
                 size_t idx = (size_t)i * P + j;
-                float x1c = x1_hat[idx];
-                if (x1c < -1.0f) x1c = -1.0f;
-                if (x1c >  1.0f) x1c =  1.0f;
-                if (s == steps - 1) {
-                    x[idx] = x1c;
-                } else {
-                    float vel = (x1c - x[idx]) / denom;
-                    x[idx] += dt * vel;
-                }
+                float v = v_uncond[idx] + s_cfg * (v_cond[idx] - v_uncond[idx]);
+                x[idx] += dt * v;
             }
+        }
+    }
+
+    for (int i = 0; i < N; ++i) {
+        if (mask && mask[i]) continue;
+        for (int j = 0; j < P; ++j) {
+            size_t idx = (size_t)i * P + j;
+            if (x[idx] < -1.0f) x[idx] = -1.0f;
+            if (x[idx] >  1.0f) x[idx] =  1.0f;
         }
     }
 
     memcpy(out_x, x, (size_t)N * (size_t)P * sizeof(float));
     free(x);
     free(x_in);
-    free(x1_hat);
+    free(v_cond);
+    free(v_uncond);
+    free(zero_txt);
 }

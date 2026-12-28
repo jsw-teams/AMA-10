@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.31"
+#define AMA10_VERSION_STR "2026.12.32"
 #define AMA10_MAX_EXPERTS 16
 
 #ifdef __cplusplus

@@ -1122,17 +1122,26 @@ static float run_item_transfusion(const AMA10TransfusionHead *tf,
         memcpy(txt_h + (size_t)i * D, o_out_b + (size_t)t_map[i] * D, (size_t)D * sizeof(float));
     }
 
+    /* 12% Classifier-Free Guidance (CFG) unconditional dropout: zeroes txt_h so head learns v_uncond! */
+    int drop_cond = (ama10_rng_uniform(frng) < 0.12f) ? 1 : 0;
+    if (drop_cond) {
+        memset(txt_h, 0, (size_t)T_txt * (size_t)D * sizeof(float));
+        prop_core = 0;
+    }
+
     /* 50% pure Text-to-Media (mask = all 0), 50% context prefix/outpainting (mask[0..k-1] = 1) */
     if (prefix_ctx_n > 0 && prefix_ctx_n < n_media && ama10_rng_uniform(frng) < 0.50f) {
         for (int i = 0; i < prefix_ctx_n; ++i) mask[i] = 1;
     }
-    /* 25% pure-noise tau=0.0 training + 75% noisy-weighted tau in (0, 0.92] -> rock-solid tau=0 synthesis! */
-    float u_tau = ama10_rng_uniform(frng);
-    float tau = (u_tau < 0.25f) ? 0.0f : (0.92f * powf((u_tau - 0.25f) / 0.75f, 1.35f));
+    /* Logit-Normal / Full-Range Rectified Flow time schedule tau in [0.0, 0.99] (SD3 / Flux!) */
+    float z_t = ama10_rng_normal(frng);
+    float tau = 1.0f / (1.0f + expf(-z_t));
+    if (tau < 0.001f) tau = 0.0f;
+    if (tau > 0.995f) tau = 0.995f;
     for (int i = 0; i < n_media * P; ++i) noise[i] = ama10_rng_normal(frng);
 
     float loss = ama10_transfusion_step(tf, x1, mask, n_media, txt_h, T_txt,
-                                        tau, noise, 1.0f, run_backward, dtxt_h);
+                                        tau, noise, 1.0f, run_backward, prop_core ? dtxt_h : NULL);
     if (prop_core && dtxt_h) {
         /* Gentle 0.15x grounding scale prevents flow heads from perturbing pretrained 31-lang Core! */
         for (int i = 0; i < T_txt; ++i) {
