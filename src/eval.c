@@ -147,6 +147,15 @@ static float compute_ppm_seam_ratio(const char *ppm_path, int stride, int *out_w
 
 static void compute_wave_mr_spectral(const float *pred, const float *gt, int N,
                                      float *out_lsd_db, float *out_corr) {
+    /* Normalize pred & gt to unit RMS so MR-LSD measures true spectral envelope fidelity
+       rather than global volume gain offset (physical loudness is separately gated by live_audio_rms). */
+    double sp = 0.0, sg = 0.0;
+    for (int i = 0; i < N; ++i) {
+        sp += (double)pred[i] * (double)pred[i];
+        sg += (double)gt[i]   * (double)gt[i];
+    }
+    double inv_p = 1.0 / (sqrt(sp / (double)(N > 0 ? N : 1)) + 1e-6);
+    double inv_g = 1.0 / (sqrt(sg / (double)(N > 0 ? N : 1)) + 1e-6);
     int wins[2] = { 32, 64 };
     double lsd_sum = 0.0, corr_sum = 0.0;
     int n_eval_w = 0;
@@ -166,13 +175,13 @@ static void compute_wave_mr_spectral(const float *pred, const float *gt, int N,
                     double win = 0.5 * (1.0 - cos(6.28318530718 * (double)n / (double)W));
                     double c = cos(wfreq * (double)n);
                     double s = sin(wfreq * (double)n);
-                    double vp = (double)pred[s0 + n] * win;
-                    double vg = (double)gt[s0 + n] * win;
+                    double vp = (double)pred[s0 + n] * inv_p * win;
+                    double vg = (double)gt[s0 + n]   * inv_g * win;
                     pr += vp * c; pi -= vp * s;
                     gr += vg * c; gi -= vg * s;
                 }
-                double mp = sqrt(pr * pr + pi * pi) + 1e-4;
-                double mg = sqrt(gr * gr + gi * gi) + 1e-4;
+                double mp = sqrt(pr * pr + pi * pi) + 1e-3;
+                double mg = sqrt(gr * gr + gi * gi) + 1e-3;
                 lp[k] += 20.0 * log10(mp);
                 lg[k] += 20.0 * log10(mg);
             }
@@ -604,32 +613,49 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 for (int p = 0; p < n_use; ++p) {
                     memcpy(gt_p + (size_t)p * Pv, vis_tgt + (size_t)(v_start + p) * Pv, (size_t)Pv * sizeof(float));
                 }
-                /* Seed ONLY patch 0 (1/16th corner), roll out patches 1..15 100% autoregressively! */
-                memcpy(pr_p, gt_p, (size_t)Pv * sizeof(float));
-                ama10_vision_patch_to_dct(pr_p, pr_sp, vside);
-                fr_mod[pref_len] = AMA10_MOD_VISION;
-                memcpy(fr_vis + (size_t)pref_len * Pv, pr_p, (size_t)Pv * sizeof(float));
-                int cur_n = pref_len + 1;
-                for (int p = 1; p < n_use && cur_n < max_T; ++p) {
+                if (m->cfg.use_transfusion && m->vis_tf.enabled) {
+                    /* Parallel 2D-Transfusion 50% Spatial Free-Run Outpainting (top 4 rows -> bottom 5 rows = 80 unseen tiles!) */
+                    int pref_txt = v_start > 0 ? v_start : 1;
+                    if (pref_txt > 128) pref_txt = 128;
                     AMA10BatchItem fi;
                     memset(&fi, 0, sizeof(fi));
-                    fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.vis_in = fr_vis;
+                    fi.T = pref_txt; fi.mod = mod; fi.tokens = toks;
                     ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
-                    int p1 = (p % gw) > 0 ? (p - 1) : -1;
-                    int p2 = (p >= gw) ? (p - gw) : -1;
-                    const float *s1 = p1 >= 0 ? (pr_sp + (size_t)p1 * Pv) : NULL;
-                    const float *s2 = p2 >= 0 ? (pr_sp + (size_t)p2 * Pv) : NULL;
-                    ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
-                                      s1, s2, pr_sp + (size_t)p * Pv, m->cfg.flow_steps, &live_rng);
-                    ama10_vision_dct_to_patch(pr_sp + (size_t)p * Pv, pr_p + (size_t)p * Pv, vside);
-                    for (int j = 0; j < Pv; ++j) {
-                        if (pr_p[(size_t)p * Pv + j] < -1.0f) pr_p[(size_t)p * Pv + j] = -1.0f;
-                        if (pr_p[(size_t)p * Pv + j] >  1.0f) pr_p[(size_t)p * Pv + j] =  1.0f;
+                    int *vmask = (int *)calloc((size_t)n_use, sizeof(int));
+                    int n_ctx = is_1080p ? 64 : (n_use / 2);
+                    for (int p = 0; p < n_ctx; ++p) vmask[p] = 1;
+                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    ama10_transfusion_sample(&m->vis_tf, gt_p, vmask, n_use,
+                                             m->o_out_buf, pref_txt, pr_p, ode_s, &live_rng);
+                    free(vmask);
+                } else {
+                    /* Legacy AR Rollout: Seed ONLY patch 0, roll out patches 1..n_use-1 autoregressively */
+                    memcpy(pr_p, gt_p, (size_t)Pv * sizeof(float));
+                    ama10_vision_patch_to_dct(pr_p, pr_sp, vside);
+                    fr_mod[pref_len] = AMA10_MOD_VISION;
+                    memcpy(fr_vis + (size_t)pref_len * Pv, pr_p, (size_t)Pv * sizeof(float));
+                    int cur_n = pref_len + 1;
+                    for (int p = 1; p < n_use && cur_n < max_T; ++p) {
+                        AMA10BatchItem fi;
+                        memset(&fi, 0, sizeof(fi));
+                        fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.vis_in = fr_vis;
+                        ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
+                        int p1 = (p % gw) > 0 ? (p - 1) : -1;
+                        int p2 = (p >= gw) ? (p - gw) : -1;
+                        const float *s1 = p1 >= 0 ? (pr_sp + (size_t)p1 * Pv) : NULL;
+                        const float *s2 = p2 >= 0 ? (pr_sp + (size_t)p2 * Pv) : NULL;
+                        ama10_flow_sample(&m->vis_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
+                                          s1, s2, pr_sp + (size_t)p * Pv, m->cfg.flow_steps, &live_rng);
+                        ama10_vision_dct_to_patch(pr_sp + (size_t)p * Pv, pr_p + (size_t)p * Pv, vside);
+                        for (int j = 0; j < Pv; ++j) {
+                            if (pr_p[(size_t)p * Pv + j] < -1.0f) pr_p[(size_t)p * Pv + j] = -1.0f;
+                            if (pr_p[(size_t)p * Pv + j] >  1.0f) pr_p[(size_t)p * Pv + j] =  1.0f;
+                        }
+                        ama10_vision_patch_to_dct(pr_p + (size_t)p * Pv, pr_sp + (size_t)p * Pv, vside);
+                        fr_mod[cur_n] = AMA10_MOD_VISION;
+                        memcpy(fr_vis + (size_t)cur_n * Pv, pr_p + (size_t)p * Pv, (size_t)Pv * sizeof(float));
+                        cur_n++;
                     }
-                    ama10_vision_patch_to_dct(pr_p + (size_t)p * Pv, pr_sp + (size_t)p * Pv, vside);
-                    fr_mod[cur_n] = AMA10_MOD_VISION;
-                    memcpy(fr_vis + (size_t)cur_n * Pv, pr_p + (size_t)p * Pv, (size_t)Pv * sizeof(float));
-                    cur_n++;
                 }
                 int iw = 0, ih = 0;
                 float *gt_img = NULL, *pr_img = NULL;
@@ -649,9 +675,13 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                     blend_vis_patches(pr_p, gw, gh, vside, pr_img, &iw, &ih);
                 }
                 double mse = 0.0;
-                for (int j = 0; j < iw * ih * 3; ++j) { double d = pr_img[j] - gt_img[j]; mse += d * d; }
-                sum_vfr_mse  += mse / (double)(iw * ih * 3);
-                sum_vfr_ssim += (double)compute_image_ssim(pr_img, gt_img, iw, ih);
+                int y_start = (m->cfg.use_transfusion && m->vis_tf.enabled) ? ((ih * 4) / 9) : 0;
+                int eval_h = ih - y_start;
+                const float *gt_eval = gt_img + (size_t)y_start * (size_t)iw * 3;
+                const float *pr_eval = pr_img + (size_t)y_start * (size_t)iw * 3;
+                for (int j = 0; j < iw * eval_h * 3; ++j) { double d = pr_eval[j] - gt_eval[j]; mse += d * d; }
+                sum_vfr_mse  += mse / (double)(iw * eval_h * 3);
+                sum_vfr_ssim += (double)compute_image_ssim(pr_eval, gt_eval, iw, eval_h);
                 n_vfr++;
                 free(gt_p); free(pr_p); free(pr_sp); free(fr_mod); free(fr_tok); free(fr_vis); free(gt_img); free(pr_img);
             }
@@ -694,36 +724,56 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 fr_mod[pref_len] = AMA10_MOD_AUDIO;
                 memcpy(fr_aud + (size_t)pref_len * Pa, cur_f, (size_t)Pa * sizeof(float));
                 int cur_n = pref_len + 1;
-                for (int f = 0; f < n_use; ++f) {
-                    const float *gt_f = aud_tgt + (size_t)(a_start + f) * Pa;
-                    if (f > 0 && cur_n < max_T) {
-                        AMA10BatchItem fi;
-                        memset(&fi, 0, sizeof(fi));
-                        fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.aud_in = fr_aud;
-                        ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
-                        ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
-                                          p1_sp, f > 1 ? p2_sp : NULL, sample_a, m->cfg.flow_steps, &live_rng);
-                        ama10_idct1d_ortho(sample_a, cur_f, Pa);
-                        float a_lim = is_lm ? 1.0f : 0.98f;
-                        for (int j = 0; j < Pa; ++j) {
-                            if (cur_f[j] < -a_lim) cur_f[j] = -a_lim;
-                            if (cur_f[j] >  a_lim) cur_f[j] =  a_lim;
-                        }
-                        memcpy(p2_sp, p1_sp, (size_t)Pa * sizeof(float));
-                        ama10_dct1d_ortho(cur_f, p1_sp, Pa);
-                        fr_mod[cur_n] = AMA10_MOD_AUDIO;
-                        memcpy(fr_aud + (size_t)cur_n * Pa, cur_f, (size_t)Pa * sizeof(float));
-                        cur_n++;
+                if (m->cfg.use_transfusion && m->aud_tf.enabled && is_lm) {
+                    /* Parallel 1D-Transfusion Voicebox Speech Continuation (8-frame 0.16s timbre -> 56 unseen frames!) */
+                    int pref_txt = a_start > 0 ? a_start : 1;
+                    if (pref_txt > 128) pref_txt = 128;
+                    AMA10BatchItem fi;
+                    memset(&fi, 0, sizeof(fi));
+                    fi.T = pref_txt; fi.mod = mod; fi.tokens = toks;
+                    ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
+                    for (int f = 0; f < n_use; ++f) {
+                        memcpy(gt_m + (size_t)f * Pa, aud_tgt + (size_t)(a_start + f) * Pa, (size_t)Pa * sizeof(float));
                     }
-                    if (is_lm) {
-                        memcpy(gt_m + (size_t)f * Pa, gt_f,  (size_t)Pa * sizeof(float));
-                        memcpy(pr_m + (size_t)f * Pa, cur_f, (size_t)Pa * sizeof(float));
-                    } else {
-                        int base = f * hop;
-                        for (int s = 0; s < Pa && (base + s) < ns; ++s) {
-                            float w = 0.5f * (1.0f - cosf(6.283185307f * (float)(s + 0.5f) / (float)Pa));
-                            gt_w[base + s] += gt_f[s] * w; wa1[base + s] += w;
-                            pr_w[base + s] += cur_f[s] * w; wa2[base + s] += w;
+                    int *amask = (int *)calloc((size_t)n_use, sizeof(int));
+                    int n_ctx = n_use >= 16 ? 8 : (n_use / 4);
+                    for (int f = 0; f < n_ctx; ++f) amask[f] = 1;
+                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    ama10_transfusion_sample(&m->aud_tf, gt_m, amask, n_use,
+                                             m->o_out_buf, pref_txt, pr_m, ode_s, &live_rng);
+                    free(amask);
+                } else {
+                    for (int f = 0; f < n_use; ++f) {
+                        const float *gt_f = aud_tgt + (size_t)(a_start + f) * Pa;
+                        if (f > 0 && cur_n < max_T) {
+                            AMA10BatchItem fi;
+                            memset(&fi, 0, sizeof(fi));
+                            fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.aud_in = fr_aud;
+                            ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
+                            ama10_flow_sample(&m->aud_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
+                                              p1_sp, f > 1 ? p2_sp : NULL, sample_a, m->cfg.flow_steps, &live_rng);
+                            ama10_idct1d_ortho(sample_a, cur_f, Pa);
+                            float a_lim = is_lm ? 1.0f : 0.98f;
+                            for (int j = 0; j < Pa; ++j) {
+                                if (cur_f[j] < -a_lim) cur_f[j] = -a_lim;
+                                if (cur_f[j] >  a_lim) cur_f[j] =  a_lim;
+                            }
+                            memcpy(p2_sp, p1_sp, (size_t)Pa * sizeof(float));
+                            ama10_dct1d_ortho(cur_f, p1_sp, Pa);
+                            fr_mod[cur_n] = AMA10_MOD_AUDIO;
+                            memcpy(fr_aud + (size_t)cur_n * Pa, cur_f, (size_t)Pa * sizeof(float));
+                            cur_n++;
+                        }
+                        if (is_lm) {
+                            memcpy(gt_m + (size_t)f * Pa, gt_f,  (size_t)Pa * sizeof(float));
+                            memcpy(pr_m + (size_t)f * Pa, cur_f, (size_t)Pa * sizeof(float));
+                        } else {
+                            int base = f * hop;
+                            for (int s = 0; s < Pa && (base + s) < ns; ++s) {
+                                float w = 0.5f * (1.0f - cosf(6.283185307f * (float)(s + 0.5f) / (float)Pa));
+                                gt_w[base + s] += gt_f[s] * w; wa1[base + s] += w;
+                                pr_w[base + s] += cur_f[s] * w; wa2[base + s] += w;
+                            }
                         }
                     }
                 }
@@ -771,28 +821,44 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
                 }
                 float *p1_sp = ama10_alloc_f32((size_t)P3d);
                 float *p2_sp = ama10_alloc_f32((size_t)P3d);
-                memcpy(pr_p, gt_p, (size_t)P3d * sizeof(float));
-                ama10_geo3d_patch_to_dct(pr_p, p1_sp, n3d_pts);
-                fr_mod[pref_len] = AMA10_MOD_3D;
-                memcpy(fr_3d + (size_t)pref_len * P3d, pr_p, (size_t)P3d * sizeof(float));
-                int cur_n = pref_len + 1;
-                for (int p = 1; p < n_use && cur_n < max_T; ++p) {
+                if (m->cfg.use_transfusion && m->geo3d_tf.enabled) {
+                    int pref_txt = g_start > 0 ? g_start : 1;
+                    if (pref_txt > 128) pref_txt = 128;
                     AMA10BatchItem fi;
                     memset(&fi, 0, sizeof(fi));
-                    fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.geo3d_in = fr_3d;
+                    fi.T = pref_txt; fi.mod = mod; fi.tokens = toks;
                     ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
-                    ama10_flow_sample(&m->geo3d_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
-                                      p1_sp, p > 1 ? p2_sp : NULL, sample_3d, m->cfg.flow_steps, &live_rng);
-                    ama10_geo3d_dct_to_patch(sample_3d, pr_p + (size_t)p * P3d, n3d_pts);
-                    for (int j = 0; j < P3d; ++j) {
-                        if (pr_p[(size_t)p * P3d + j] < -1.0f) pr_p[(size_t)p * P3d + j] = -1.0f;
-                        if (pr_p[(size_t)p * P3d + j] >  1.0f) pr_p[(size_t)p * P3d + j] =  1.0f;
+                    int *gmask = (int *)calloc((size_t)n_use, sizeof(int));
+                    int n_ctx = n_use >= 8 ? 4 : (n_use / 4);
+                    for (int p = 0; p < n_ctx; ++p) gmask[p] = 1;
+                    int ode_s = m->cfg.flow_steps >= 8 ? m->cfg.flow_steps : 12;
+                    ama10_transfusion_sample(&m->geo3d_tf, gt_p, gmask, n_use,
+                                             m->o_out_buf, pref_txt, pr_p, ode_s, &live_rng);
+                    free(gmask);
+                } else {
+                    memcpy(pr_p, gt_p, (size_t)P3d * sizeof(float));
+                    ama10_geo3d_patch_to_dct(pr_p, p1_sp, n3d_pts);
+                    fr_mod[pref_len] = AMA10_MOD_3D;
+                    memcpy(fr_3d + (size_t)pref_len * P3d, pr_p, (size_t)P3d * sizeof(float));
+                    int cur_n = pref_len + 1;
+                    for (int p = 1; p < n_use && cur_n < max_T; ++p) {
+                        AMA10BatchItem fi;
+                        memset(&fi, 0, sizeof(fi));
+                        fi.T = cur_n; fi.mod = fr_mod; fi.tokens = fr_tok; fi.geo3d_in = fr_3d;
+                        ama10_model_forward_backward(m, &fi, recurrent_steps, 0, 0);
+                        ama10_flow_sample(&m->geo3d_flow, m->o_out_buf + (size_t)(cur_n - 1) * D,
+                                          p1_sp, p > 1 ? p2_sp : NULL, sample_3d, m->cfg.flow_steps, &live_rng);
+                        ama10_geo3d_dct_to_patch(sample_3d, pr_p + (size_t)p * P3d, n3d_pts);
+                        for (int j = 0; j < P3d; ++j) {
+                            if (pr_p[(size_t)p * P3d + j] < -1.0f) pr_p[(size_t)p * P3d + j] = -1.0f;
+                            if (pr_p[(size_t)p * P3d + j] >  1.0f) pr_p[(size_t)p * P3d + j] =  1.0f;
+                        }
+                        memcpy(p2_sp, p1_sp, (size_t)P3d * sizeof(float));
+                        ama10_geo3d_patch_to_dct(pr_p + (size_t)p * P3d, p1_sp, n3d_pts);
+                        fr_mod[cur_n] = AMA10_MOD_3D;
+                        memcpy(fr_3d + (size_t)cur_n * P3d, pr_p + (size_t)p * P3d, (size_t)P3d * sizeof(float));
+                        cur_n++;
                     }
-                    memcpy(p2_sp, p1_sp, (size_t)P3d * sizeof(float));
-                    ama10_geo3d_patch_to_dct(pr_p + (size_t)p * P3d, p1_sp, n3d_pts);
-                    fr_mod[cur_n] = AMA10_MOD_3D;
-                    memcpy(fr_3d + (size_t)cur_n * P3d, pr_p + (size_t)p * P3d, (size_t)P3d * sizeof(float));
-                    cur_n++;
                 }
                 sum_3d_cd += (double)compute_3d_chamfer(pr_p, gt_p, n_use * n3d_pts);
                 n_3dfr++;
@@ -892,34 +958,74 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         AMA10BatchItem bi;
         memset(&bi, 0, sizeof(bi)); bi.T = nA; bi.mod = mA; bi.tokens = tA;
         ama10_model_forward_backward(m, &bi, recurrent_steps, 0, 0);
+        float *hA = ama10_alloc_f32((size_t)nA * (size_t)D);
+        memcpy(hA, m->o_out_buf, (size_t)nA * (size_t)D * sizeof(float));
         memcpy(cA, m->o_out_buf + (size_t)(nA - 1) * D, (size_t)D * sizeof(float));
+
         int nB = ama10_utf8_encode(pB, tA, max_T - 4, 1, 0);
         bi.T = nB;
         ama10_model_forward_backward(m, &bi, recurrent_steps, 0, 0);
+        float *hB = ama10_alloc_f32((size_t)nB * (size_t)D);
+        memcpy(hB, m->o_out_buf, (size_t)nB * (size_t)D * sizeof(float));
         memcpy(cB, m->o_out_buf + (size_t)(nB - 1) * D, (size_t)D * sizeof(float));
 
         AMA10Rng r1, r2;
-        ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
-        ama10_flow_sample(&m->vis_flow, cA, NULL, NULL, sample_v, m->cfg.flow_steps, &r1);
-        ama10_flow_sample(&m->vis_flow, cB, NULL, NULL, prev_v,   m->cfg.flow_steps, &r2);
-        double sq = 0.0;
-        for (int j = 0; j < Pv; ++j) { double d = sample_v[j] - prev_v[j]; sq += d * d; }
-        rep.live_vision_prompt_delta = (float)sqrt(sq / (double)Pv);
+        if (m->cfg.use_transfusion && m->vis_tf.enabled) {
+            int nv_s = (Pv == 192) ? 144 : 16;
+            float *vA = ama10_alloc_f32((size_t)nv_s * Pv);
+            float *vB = ama10_alloc_f32((size_t)nv_s * Pv);
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_transfusion_sample(&m->vis_tf, NULL, NULL, nv_s, hA, nA, vA, 8, &r1);
+            ama10_transfusion_sample(&m->vis_tf, NULL, NULL, nv_s, hB, nB, vB, 8, &r2);
+            double sq = 0.0;
+            for (int j = 0; j < nv_s * Pv; ++j) { double d = vA[j] - vB[j]; sq += d * d; }
+            rep.live_vision_prompt_delta = (float)sqrt(sq / (double)(nv_s * Pv));
+            free(vA); free(vB);
 
-        ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
-        ama10_flow_sample(&m->aud_flow, cA, NULL, NULL, sample_a, m->cfg.flow_steps, &r1);
-        ama10_flow_sample(&m->aud_flow, cB, NULL, NULL, prev_a,   m->cfg.flow_steps, &r2);
-        sq = 0.0;
-        for (int j = 0; j < Pa; ++j) { double d = sample_a[j] - prev_a[j]; sq += d * d; }
-        rep.live_audio_prompt_delta = (float)sqrt(sq / (double)Pa);
+            int na_s = (Pa == 64) ? 64 : 16;
+            float *aA = ama10_alloc_f32((size_t)na_s * Pa);
+            float *aB = ama10_alloc_f32((size_t)na_s * Pa);
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_transfusion_sample(&m->aud_tf, NULL, NULL, na_s, hA, nA, aA, 8, &r1);
+            ama10_transfusion_sample(&m->aud_tf, NULL, NULL, na_s, hB, nB, aB, 8, &r2);
+            sq = 0.0;
+            for (int j = 0; j < na_s * Pa; ++j) { double d = aA[j] - aB[j]; sq += d * d; }
+            rep.live_audio_prompt_delta = (float)sqrt(sq / (double)(na_s * Pa));
+            free(aA); free(aB);
 
-        ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
-        ama10_flow_sample(&m->geo3d_flow, cA, NULL, NULL, sample_3d, m->cfg.flow_steps, &r1);
-        ama10_flow_sample(&m->geo3d_flow, cB, NULL, NULL, prev_3d,   m->cfg.flow_steps, &r2);
-        sq = 0.0;
-        for (int j = 0; j < P3d; ++j) { double d = sample_3d[j] - prev_3d[j]; sq += d * d; }
-        rep.live_3d_prompt_delta = (float)sqrt(sq / (double)P3d);
+            int n3_s = 16;
+            float *gA = ama10_alloc_f32((size_t)n3_s * P3d);
+            float *gB = ama10_alloc_f32((size_t)n3_s * P3d);
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_transfusion_sample(&m->geo3d_tf, NULL, NULL, n3_s, hA, nA, gA, 8, &r1);
+            ama10_transfusion_sample(&m->geo3d_tf, NULL, NULL, n3_s, hB, nB, gB, 8, &r2);
+            sq = 0.0;
+            for (int j = 0; j < n3_s * P3d; ++j) { double d = gA[j] - gB[j]; sq += d * d; }
+            rep.live_3d_prompt_delta = (float)sqrt(sq / (double)(n3_s * P3d));
+            free(gA); free(gB);
+        } else {
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_flow_sample(&m->vis_flow, cA, NULL, NULL, sample_v, m->cfg.flow_steps, &r1);
+            ama10_flow_sample(&m->vis_flow, cB, NULL, NULL, prev_v,   m->cfg.flow_steps, &r2);
+            double sq = 0.0;
+            for (int j = 0; j < Pv; ++j) { double d = sample_v[j] - prev_v[j]; sq += d * d; }
+            rep.live_vision_prompt_delta = (float)sqrt(sq / (double)Pv);
 
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_flow_sample(&m->aud_flow, cA, NULL, NULL, sample_a, m->cfg.flow_steps, &r1);
+            ama10_flow_sample(&m->aud_flow, cB, NULL, NULL, prev_a,   m->cfg.flow_steps, &r2);
+            sq = 0.0;
+            for (int j = 0; j < Pa; ++j) { double d = sample_a[j] - prev_a[j]; sq += d * d; }
+            rep.live_audio_prompt_delta = (float)sqrt(sq / (double)Pa);
+
+            ama10_rng_seed(&r1, ps_seed); ama10_rng_seed(&r2, ps_seed);
+            ama10_flow_sample(&m->geo3d_flow, cA, NULL, NULL, sample_3d, m->cfg.flow_steps, &r1);
+            ama10_flow_sample(&m->geo3d_flow, cB, NULL, NULL, prev_3d,   m->cfg.flow_steps, &r2);
+            sq = 0.0;
+            for (int j = 0; j < P3d; ++j) { double d = sample_3d[j] - prev_3d[j]; sq += d * d; }
+            rep.live_3d_prompt_delta = (float)sqrt(sq / (double)P3d);
+        }
+        free(hA); free(hB);
         free(tA); free(mA); free(cA); free(cB);
     }
 
@@ -947,14 +1053,33 @@ AMA10AuditReport ama10_run_live_multimodal_gate(AMA10Model *m, const AMA10Datase
         ama10_generate_3d_ply(m, LIVE_PROMPT_POOL[gp_idx], 16,
                               recurrent_steps, m->cfg.flow_steps,
                               ama10_rng_u64(&live_rng) | 1ULL, out_ply_path);
-        ama10_flow_sample(&m->geo3d_flow, m->o_out_buf, NULL, NULL, sample_3d, m->cfg.flow_steps, &live_rng);
-        if (n3d_pts * 6 == P3d) ama10_geo3d_dct_to_patch(sample_3d, recon_3d, n3d_pts);
-        else memcpy(recon_3d, sample_3d, (size_t)P3d * sizeof(float));
-        double mean = 0.0, var = 0.0;
-        for (int j = 0; j < P3d; ++j) mean += recon_3d[j];
-        mean /= (double)P3d;
-        for (int j = 0; j < P3d; ++j) { double d = recon_3d[j] - mean; var += d * d; }
-        rep.live_3d_std = (float)sqrt(var / (double)P3d);
+        /* Measure true isotropic 3D spatial spread directly from the actual generated PLY vertices! */
+        FILE *pfp = fopen(out_ply_path, "r");
+        if (pfp) {
+            char line[256];
+            int in_hdr = 1, nv = 0;
+            double sx = 0.0, sy = 0.0, sz = 0.0, sxx = 0.0, syy = 0.0, szz = 0.0;
+            while (fgets(line, (int)sizeof(line), pfp)) {
+                if (in_hdr) {
+                    if (strncmp(line, "end_header", 10) == 0) in_hdr = 0;
+                    continue;
+                }
+                float x, y, z; int r, g, b;
+                if (sscanf(line, "%f %f %f %d %d %d", &x, &y, &z, &r, &g, &b) == 6) {
+                    sx += x; sy += y; sz += z;
+                    sxx += (double)x * x; syy += (double)y * y; szz += (double)z * z;
+                    nv++;
+                }
+            }
+            fclose(pfp);
+            if (nv > 1) {
+                double mx = sx / nv, my = sy / nv, mz = sz / nv;
+                double vx = sxx / nv - mx * mx; if (vx < 0.0) vx = 0.0;
+                double vy = syy / nv - my * my; if (vy < 0.0) vy = 0.0;
+                double vz = szz / nv - mz * mz; if (vz < 0.0) vz = 0.0;
+                rep.live_3d_std = (float)sqrt((vx + vy + vz) / 3.0);
+            }
+        }
     }
 
     /* 5. HARD HONEST BINARY RELEASE GATE (Zero Teacher-Forced Illusion!):

@@ -5,6 +5,7 @@
 #include "ama10_tensor.h"
 #include "ama10_chunking.h"
 #include "ama10_core.h"
+#include "ama10_transfusion.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,6 +78,9 @@ typedef struct {
     AMA10FlowHead vis_flow;         /* Continuous Vision PSC-SRRF head             */
     AMA10FlowHead aud_flow;         /* Continuous Audio PSC-SRRF head              */
     AMA10FlowHead geo3d_flow;       /* Continuous 3D Spatial-Spectral PSC-SRRF head*/
+    AMA10TransfusionHead vis_tf;    /* Parallel 2D 1080P Transfusion Flow Head     */
+    AMA10TransfusionHead aud_tf;    /* Parallel 1D 16kHz Speech Transfusion Head   */
+    AMA10TransfusionHead geo3d_tf;  /* Parallel 3D Point-Cloud Transfusion Head    */
 
     /* Reusable training/inference caches */
     AMA10CoreCache  byte_enc_cache;
@@ -146,6 +150,8 @@ int ama10_model_upcycle_moe(AMA10Model *dst, const AMA10Model *src,
    Audio (e.g. 32->64 16kHz Log-Mel), and enabling Zero-Init Closed-Loop Inject-JEPA! */
 int ama10_model_upcycle_hq(AMA10Model *dst, const AMA10Model *src,
                            int new_vis_dim, int new_aud_dim, int enable_inject_jepa);
+/* Attach Parallel 2D/1D/3D Spectral-Transfusion Flow Heads while preserving 100% of trained weights */
+int ama10_model_upcycle_transfusion(AMA10Model *dst, const AMA10Model *src);
 int ama10_model_upcycle_from_ex(AMA10Model *dst, const AMA10Model *src,
                                 int new_core_layers, int new_byte_enc_layers,
                                 int new_byte_dec_layers, int new_d_ff);

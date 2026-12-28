@@ -16,6 +16,7 @@ add_library(ama10_core STATIC
     src/opencl_core.c
     src/chunking.c
     src/core.c
+    src/transfusion.c
     src/omni.c
     src/optim.c
     src/data.c

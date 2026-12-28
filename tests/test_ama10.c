@@ -1114,6 +1114,95 @@ static void test_inject_jepa_hkv_and_logmel(void) {
     free(hd_in); free(hd_out); free(hd_tiles);
 }
 
+/* 14. Unified Parallel Spectral-Transfusion Flow Analytical Gradcheck, Upcycling & AMA10FP6 */
+static void test_transfusion_gradcheck_and_fp6(void) {
+    printf("\n[Test 14] Parallel 2D/1D/3D Spectral-Transfusion Analytical Gradcheck & AMA10FP6\n");
+    AMA10Rng rng; ama10_rng_seed(&rng, 20261230ULL);
+    AMA10ParamList pl; ama10_param_list_init(&pl);
+    AMA10TransfusionHead tf;
+    int P = 6, C = 12, D = 8, H = 2, F = 16, NL = 2, N = 4, T_txt = 3;
+    ama10_transfusion_init(&tf, P, C, D, H, F, NL, 2, "tf.test", &pl, &rng);
+
+    float *x1    = ama10_alloc_f32((size_t)N * P);
+    float *noise = ama10_alloc_f32((size_t)N * P);
+    float *txt_h = ama10_alloc_f32((size_t)T_txt * C);
+    float *dtxt  = ama10_alloc_f32((size_t)T_txt * C);
+    int mask[4]  = { 1, 0, 0, 0 };
+    for (int i = 0; i < N * P; ++i) { x1[i] = 0.5f * ama10_rng_normal(&rng); noise[i] = 0.5f * ama10_rng_normal(&rng); }
+    for (int i = 0; i < T_txt * C; ++i) txt_h[i] = 0.5f * ama10_rng_normal(&rng);
+    float tau = 0.37f;
+
+    ama10_param_zero_grad(&pl);
+    float base_l = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 1, dtxt);
+    float max_err = 0.0f;
+    float eps = 2e-3f;
+    /* Check analytical gradients across output head, cross-attention, self-attention, AdaLN, input proj */
+    size_t check_pids[6] = { 0, 2, 5, 11, 16, pl.count - 2 };
+    for (int ci = 0; ci < 6; ++ci) {
+        size_t pid = check_pids[ci] % pl.count;
+        AMA10Param *p = &pl.items[pid];
+        for (size_t k = 0; k < p->numel && k < 3; ++k) {
+            float orig = p->data[k];
+            float ana  = p->grad[k];
+            p->data[k] = orig + eps;
+            float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+            p->data[k] = orig - eps;
+            float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+            p->data[k] = orig;
+            float num = (lp - lm) / (2.0f * eps);
+            float err = fabsf(ana - num);
+            if (err > max_err) max_err = err;
+        }
+    }
+    /* Check analytical gradient into AMA-10 Core d_txt_h */
+    float max_txt_err = 0.0f;
+    for (int k = 0; k < 6; ++k) {
+        float orig = txt_h[k];
+        float ana  = dtxt[k];
+        txt_h[k] = orig + eps;
+        float lp = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+        txt_h[k] = orig - eps;
+        float lm = ama10_transfusion_step(&tf, x1, mask, N, txt_h, T_txt, tau, noise, 1.0f, 0, NULL);
+        txt_h[k] = orig;
+        float err = fabsf(ana - (lp - lm) / (2.0f * eps));
+        if (err > max_txt_err) max_txt_err = err;
+    }
+    float *samp = ama10_alloc_f32((size_t)N * P);
+    ama10_transfusion_sample(&tf, x1, mask, N, txt_h, T_txt, samp, 6, &rng);
+    float ctx_diff = 0.0f;
+    for (int j = 0; j < P; ++j) ctx_diff += fabsf(samp[j] - x1[j]);
+    CHECK(base_l > 0.0f && max_err < 2e-3f && max_txt_err < 2e-3f && ctx_diff < 1e-6f,
+          "Transfusion analytical gradcheck exact (param_err=%.2e, d_txt_err=%.2e, ctx_lock=%.2e)",
+          max_err, max_txt_err, ctx_diff);
+
+    /* Upcycle MICRO -> Transfusion + AMA10FP6 save/reload exactness */
+    AMA10Config c0 = ama10_config_preset(AMA10_PRESET_MICRO);
+    c0.use_inject_jepa = 1;
+    AMA10Model m0, m1, m2;
+    ama10_model_init(&m0, &c0);
+    ama10_model_upcycle_transfusion(&m1, &m0);
+    const char *fp6_path = "test_tmp_fp6.ama10";
+    int rc_s = ama10_save_checkpoint(&m1, fp6_path);
+    int rc_l = ama10_load_checkpoint(&m2, fp6_path);
+    remove(fp6_path);
+    float wdiff = 0.0f;
+    if (rc_l == 0 && m1.params.count == m2.params.count) {
+        for (size_t i = 0; i < m1.params.count; ++i) {
+            for (size_t k = 0; k < m1.params.items[i].numel; ++k) {
+                float d = fabsf(m1.params.items[i].data[k] - m2.params.items[i].data[k]);
+                if (d > wdiff) wdiff = d;
+            }
+        }
+    }
+    CHECK(rc_s == 0 && rc_l == 0 && m1.cfg.use_transfusion == 1 && m2.cfg.use_transfusion == 1 && wdiff == 0.0f,
+          "Upcycle-Transfusion + AMA10FP6 save/reload bit-exact (params=%zu->%zu, wdiff=%.2e)",
+          m0.params.total_numel, m1.params.total_numel, wdiff);
+
+    ama10_model_free(&m0); ama10_model_free(&m1); if (rc_l == 0) ama10_model_free(&m2);
+    ama10_param_list_free(&pl);
+    free(x1); free(noise); free(txt_h); free(dtxt); free(samp);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("  AMA-10 (%s) Pure-C11 Verification & Gradient-Check Suite\n", AMA10_VERSION_STR);
@@ -1133,6 +1222,7 @@ int main(void) {
     test_t2b_kd_gradcheck();
     test_concept_moe_gradcheck_and_gpu_parity();
     test_inject_jepa_hkv_and_logmel();
+    test_transfusion_gradcheck_and_fp6();
 
     printf("\n============================================================\n");
     if (g_failures == 0) {

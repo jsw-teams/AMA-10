@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* Release versioning scheme: YYYY.MM.<update_number> */
-#define AMA10_VERSION_STR "2026.12.29"
+#define AMA10_VERSION_STR "2026.12.30"
 #define AMA10_MAX_EXPERTS 16
 
 #ifdef __cplusplus
@@ -86,6 +86,7 @@ typedef struct {
     int moe_top_k;          /* Active routed experts per concept chunk (e.g. 2)   */
     int moe_d_ff;           /* Hidden width per routed expert SwiGLU (e.g. 512)   */
     int use_inject_jepa;    /* 1=Zero-Init Closed-Loop Inject-JEPA world feedback */
+    int use_transfusion;    /* 1=Unified Parallel 2D/1D Spectral-Transfusion Flow */
 } AMA10Config;
 
 static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
@@ -109,6 +110,7 @@ static inline AMA10Config ama10_config_preset(AMA10Preset preset) {
     cfg.moe_top_k          = 0;
     cfg.moe_d_ff           = 0;
     cfg.use_inject_jepa    = 0;
+    cfg.use_transfusion    = 0;
 
     switch (preset) {
         case AMA10_PRESET_MICRO:

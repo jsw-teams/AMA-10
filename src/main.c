@@ -135,14 +135,13 @@ static void scratch_free(BatchScratch *s) {
 }
 
 /* Assign label-free Out-of-Band Structural Role Channel:
-   - Natural-newline records (Q\nA): 50% EXTERNAL->MODEL at '\n', 50% RAW.
-   - Continuous prose without '\n': ~15% clean UTF-8 boundary EXTERNAL->MODEL (aligns open-ended
-     continuation prompts in live-test/chat with training!), ~85% RAW. */
+   - Natural-newline records (Q\nA): 85% EXTERNAL->MODEL at '\n' (strong Q&A alignment!), 15% RAW.
+   - Continuous prose without '\n': ~15% clean UTF-8 boundary EXTERNAL->MODEL, ~85% RAW. */
 static void assign_labelfree_role_channel(AMA10BatchItem *item, int *role_buf, uint32_t rec_id) {
     int T = item->T;
     int split = -1;
-    if (T >= 20 && (rec_id & 1U) != 0U) {
-        for (int t = 8; t < (T * 2) / 3; ++t) {
+    if (T >= 20 && (rec_id % 7U) != 0U) {
+        for (int t = 6; t < (T * 2) / 3; ++t) {
             if (item->mod[t] == AMA10_MOD_TEXT && item->tokens[t] == '\n') {
                 split = t;
                 break;
@@ -224,6 +223,7 @@ int main(int argc, char **argv) {
     int upcycle_moe_k = 2;
     int upcycle_moe_ff = 512;
     int upcycle_hq = 0;
+    int upcycle_transfusion = 0;
     int enable_inject_jepa = 0;
     float chunk_ratio_override = 0.0f;
     float lr_muon = 1.5e-2f;
@@ -268,6 +268,7 @@ int main(int argc, char **argv) {
             upcycle_moe_ff = atoi(argv[++i]);
         }
         else if (strcmp(argv[i], "--upcycle-hq") == 0) upcycle_hq = 1;
+        else if (strcmp(argv[i], "--upcycle-transfusion") == 0) upcycle_transfusion = 1;
         else if (strcmp(argv[i], "--inject-jepa") == 0) enable_inject_jepa = 1;
         else if (strcmp(argv[i], "--chunk-ratio") == 0 && i + 1 < argc) chunk_ratio_override = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lr-muon") == 0 && i + 1 < argc) lr_muon = (float)atof(argv[++i]);
@@ -420,6 +421,19 @@ int main(int argc, char **argv) {
                        uphq.params.total_numel);
                 ama10_model_free(&m);
                 m = uphq;
+            }
+            if (upcycle_transfusion && !m.cfg.use_transfusion) {
+                AMA10Model uptf;
+                if (ama10_model_upcycle_transfusion(&uptf, &m) != 0) {
+                    fprintf(stderr, "[Error] Transfusion upcycling failed\n");
+                    ama10_model_free(&m);
+                    if (has_ds) ama10_dataset_free(&ds);
+                    return 1;
+                }
+                printf("[Upcycle-Transfusion] Preserved 100%% Trained Weights + Attached Parallel 2D/1D/3D Flow Heads | %zu -> %zu params\n",
+                       m.params.total_numel, uptf.params.total_numel);
+                ama10_model_free(&m);
+                m = uptf;
             }
             if (chunk_ratio_override >= 0.15f && chunk_ratio_override <= 0.90f) {
                 m.cfg.target_chunk_ratio = chunk_ratio_override;
